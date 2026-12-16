@@ -1,0 +1,18 @@
+[package]
+name = "crucible-llm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenAI, Anthropic, Ollama/mistral.rs clients and HybridRouter for Crucible"
+
+[dependencies]
+async-trait.workspace = true
+crucible-core = { path = "../crucible-core" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true

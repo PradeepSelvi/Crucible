@@ -1,0 +1,25 @@
+[package]
+name = "crucible-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Embedded SQLite WAL event store for Crucible durable execution"
+
+[dependencies]
+async-trait.workspace = true
+crucible-core = { path = "../crucible-core" }
+rusqlite.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+criterion.workspace = true
+crucible-llm = { path = "../crucible-llm" }
+tempfile.workspace = true
+
+[[bench]]
+name = "wal_and_replay"
+harness = false

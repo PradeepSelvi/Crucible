@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/crucible-core",
+    "crates/crucible-store",
+    "crates/crucible-llm",
+    "crates/crucible-sandbox",
+    "crates/crucible-mcp",
+    "crates/crucible-daemon",
+    "crates/crucible-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/PradeepSelvi/Crucible"
+description = "Embedded, durable, capability-sandboxed AI agent execution kernel"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+axum = "0.8"
+bytes = "1.9"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+futures = "0.3"
+globset = "0.4"
+hex = "0.4"
+http = "1.2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.33", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+wasmtime = "29.0"
+wasmtime-wasi = "29.0"
+wat = "1.225"
+criterion = { version = "0.5", features = ["async_tokio"] }
+tempfile = "3.15"
+url = "2.5"
