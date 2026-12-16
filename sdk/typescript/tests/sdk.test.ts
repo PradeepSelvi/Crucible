@@ -65,6 +65,12 @@ test("CrucibleClient startRun, startRunAsync, replayRun, and exportOtel", async 
       return;
     }
 
+    if (req.method === "GET" && url === "/v1/runs/ts-run-1/stream") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.end('event: token\ndata: {"delta":"Hi"}\n\nevent: done\ndata: {}\n\n');
+      return;
+    }
+
     res.writeHead(404);
     res.end();
   });
@@ -94,6 +100,11 @@ test("CrucibleClient startRun, startRunAsync, replayRun, and exportOtel", async 
 
     const otel = await client.exportOtel("ts-run-1");
     assert.equal((otel.resourceSpans as unknown[]).length, 1);
+
+    const streamed: Array<{ event: string; data: Record<string, unknown> }> = [];
+    await client.streamRun("ts-run-1", (ev) => streamed.push(ev));
+    assert.equal(streamed[0].event, "token");
+    assert.equal(streamed[0].data.delta, "Hi");
   } finally {
     server.close();
   }

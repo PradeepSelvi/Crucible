@@ -92,4 +92,37 @@ impl ModelProvider for HybridRouter {
         }
         self.cloud.complete(&cloud_req).await
     }
+
+    async fn complete_stream(
+        &self,
+        request: &ModelRequest,
+        on_delta: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Result<ModelResponse> {
+        if self.should_try_local(request) {
+            let mut local_req = request.clone();
+            local_req.model = self.policy.local_model.clone();
+            match self.local.complete(&local_req).await {
+                Ok(resp) => {
+                    let valid = !(request.require_json
+                        && self.policy.escalate_on_invalid_json
+                        && serde_json::from_str::<Value>(&resp.content).is_err());
+                    if valid {
+                        if !resp.content.is_empty() {
+                            let _ = on_delta.send(resp.content.clone());
+                        }
+                        return Ok(resp);
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "local provider failed; escalating stream to cloud");
+                }
+            }
+        }
+
+        let mut cloud_req = request.clone();
+        if cloud_req.model.is_empty() || cloud_req.model == self.policy.local_model {
+            cloud_req.model = self.policy.cloud_model.clone();
+        }
+        self.cloud.complete_stream(&cloud_req, on_delta).await
+    }
 }

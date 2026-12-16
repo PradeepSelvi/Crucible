@@ -172,6 +172,25 @@ enum Commands {
         #[arg(long)]
         otlp_endpoint: Option<String>,
     },
+    /// Launch the embedded Crucible Web Inspector UI (`http://<bind>/ui`)
+    Ui {
+        #[arg(long, default_value = "127.0.0.1:7420")]
+        bind: SocketAddr,
+        #[arg(long, default_value = "gpt-4o-mini")]
+        model: String,
+        #[arg(long, value_enum, default_value = "mock")]
+        provider: ProviderKind,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        api_token: Option<String>,
+        #[arg(long)]
+        open: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -430,7 +449,50 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!(addr = %bind, auth_enabled = dcfg.api_token.is_some(), "starting crucibled HTTP daemon");
             crucible_daemon::serve_with_config(bind, engine, cfg, dcfg).await?;
         }
+        Commands::Ui {
+            bind,
+            model,
+            provider,
+            base_url,
+            manifest,
+            strict,
+            api_token,
+            open,
+        } => {
+            let prov = build_provider(&provider, &model, base_url.as_deref());
+            let exec = build_executor(manifest.as_ref(), strict).await?;
+            let engine = Arc::new(ExecutionEngine::new(store, prov, exec));
+            let cfg = AgentConfig {
+                model,
+                ..Default::default()
+            };
+            let dcfg = DaemonConfig {
+                api_token: api_token.or_else(|| {
+                    std::env::var("CRUCIBLE_API_TOKEN")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                }),
+                ..Default::default()
+            };
+            let url = format!("http://{bind}/ui");
+            println!("Crucible Inspector UI -> {url}");
+            if open {
+                open_browser_url(&url);
+            }
+            crucible_daemon::serve_with_config(bind, engine, cfg, dcfg).await?;
+        }
     }
 
     Ok(())
+}
+
+fn open_browser_url(url: &str) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("cmd")
+        .args(["/c", "start", "", url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
 }

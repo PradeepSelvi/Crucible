@@ -170,3 +170,52 @@ async fn anthropic_provider_parses_text_and_tool_use() {
     assert_eq!(resp.tool_calls[0].name, "read_doc");
     assert_eq!(resp.usage.total_tokens, 75);
 }
+
+#[tokio::test]
+async fn openai_provider_streams_sse_token_deltas() {
+    use axum::response::sse::{Event, Sse};
+    use futures::stream;
+    use std::convert::Infallible;
+
+    async fn mock_sse() -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+        let chunks = vec![
+            Ok(Event::default().data(r#"{"model":"gpt-4o-mini","choices":[{"delta":{"content":"Hello "}}]}"#)),
+            Ok(Event::default().data(r#"{"model":"gpt-4o-mini","choices":[{"delta":{"content":"Crucible!"}}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}}"#)),
+            Ok(Event::default().data("[DONE]")),
+        ];
+        Sse::new(stream::iter(chunks))
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route("/v1/chat/completions", post(mock_sse));
+    let _srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let prov = OpenAiProvider::with_base_url("openai", format!("http://{addr}/v1"), "sk-test");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let resp = prov
+        .complete_stream(
+            &ModelRequest {
+                model: "gpt-4o-mini".into(),
+                messages: vec![Message::user("hi")],
+                tools: vec![],
+                temperature: None,
+                max_tokens: None,
+                step_tag: StepTag::General,
+                require_json: false,
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+
+    let mut deltas = Vec::new();
+    while let Ok(d) = rx.try_recv() {
+        deltas.push(d);
+    }
+    assert_eq!(deltas, vec!["Hello ", "Crucible!"]);
+    assert_eq!(resp.content, "Hello Crucible!");
+    assert_eq!(resp.usage.total_tokens, 14);
+}

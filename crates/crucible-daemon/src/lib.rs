@@ -2,15 +2,20 @@ use axum::{
     extract::{Path, Request, State},
     http::{header, StatusCode},
     middleware::{self, Next},
-    response::Response,
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        Html, Redirect, Response,
+    },
     routing::{get, post},
     Json, Router,
 };
 use crucible_core::{
-    AgentConfig, BudgetConfig, CrucibleError, EventRecord, EventStore, ExecutionEngine,
-    ExportedRun, HumanApprovalDecision, ModelProvider, ReplayOutcome, RunOutcome, RunRecord,
-    RunStatus, ToolExecutor,
+    AgentConfig, BudgetConfig, CrucibleError, EventRecord, EventStore, EventType, ExecutionEngine,
+    ExportedRun, HumanApprovalDecision, KernelStreamEvent, ModelProvider, ReplayOutcome,
+    RunOutcome, RunRecord, RunStatus, ToolExecutor,
 };
+use futures::stream::Stream;
+use std::convert::Infallible;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -158,6 +163,7 @@ where
         .route("/v1/runs", get(list_runs::<S, M, T>).post(start_run::<S, M, T>))
         .route("/v1/runs/async", post(start_run_async::<S, M, T>))
         .route("/v1/runs/{run_id}", get(get_run::<S, M, T>))
+        .route("/v1/runs/{run_id}/stream", get(stream_run::<S, M, T>))
         .route("/v1/runs/{run_id}/resume", post(resume_run::<S, M, T>))
         .route("/v1/runs/{run_id}/approve", post(approve_run::<S, M, T>))
         .route("/v1/runs/{run_id}/replay", post(replay_run::<S, M, T>))
@@ -169,6 +175,8 @@ where
         ));
 
     Router::new()
+        .route("/", get(|| async { Redirect::temporary("/ui") }))
+        .route("/ui", get(inspector_ui))
         .route("/health", get(health))
         .merge(api_routes)
         .with_state(state)
@@ -285,8 +293,123 @@ where
     Ok(local_addr)
 }
 
+async fn inspector_ui() -> Html<&'static str> {
+    Html(include_str!("ui/index.html"))
+}
+
 async fn health() -> Json<Value> {
     Json(json!({"status": "ok", "service": "crucibled", "version": "0.1.0"}))
+}
+
+fn is_stream_terminal(ev_type: EventType) -> bool {
+    matches!(
+        ev_type,
+        EventType::RunCompleted
+            | EventType::RunFailed
+            | EventType::BudgetExceeded
+            | EventType::HumanApprovalRequested
+    )
+}
+
+async fn stream_run<S, M, T>(
+    State(state): State<DaemonState<S, M, T>>,
+    Path(run_id): Path<String>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)>
+where
+    S: EventStore + 'static,
+    M: ModelProvider + 'static,
+    T: ToolExecutor + 'static,
+{
+    let _run = state
+        .engine
+        .store()
+        .get_run(&run_id)
+        .await
+        .map_err(map_err)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("run not found: {run_id}")))?;
+
+    let mut rx = state.engine.subscribe();
+    let existing = state
+        .engine
+        .store()
+        .get_events(&run_id)
+        .await
+        .map_err(map_err)?;
+
+    let (tx, event_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
+    let rid = run_id.clone();
+
+    tokio::spawn(async move {
+        let mut last_id = 0i64;
+        let mut finished = false;
+
+        for ev in existing {
+            last_id = last_id.max(ev.event_id);
+            if is_stream_terminal(ev.event_type) {
+                finished = true;
+            }
+            if let Ok(data) = serde_json::to_string(&ev) {
+                if tx.send(Ok(Event::default().event("wal").data(data))).await.is_err() {
+                    return;
+                }
+            }
+        }
+
+        if finished {
+            let _ = tx.send(Ok(Event::default().event("done").data("{}"))).await;
+            return;
+        }
+
+        loop {
+            match rx.recv().await {
+                Ok(KernelStreamEvent::Wal { event }) => {
+                    if event.run_id != rid || event.event_id <= last_id {
+                        continue;
+                    }
+                    last_id = event.event_id;
+                    let term = is_stream_terminal(event.event_type);
+                    if let Ok(data) = serde_json::to_string(&event) {
+                        if tx.send(Ok(Event::default().event("wal").data(data))).await.is_err() {
+                            return;
+                        }
+                    }
+                    if term {
+                        let _ = tx.send(Ok(Event::default().event("done").data("{}"))).await;
+                        return;
+                    }
+                }
+                Ok(KernelStreamEvent::TokenDelta {
+                    run_id: ev_rid,
+                    step_index,
+                    delta,
+                }) => {
+                    if ev_rid != rid {
+                        continue;
+                    }
+                    let payload = json!({
+                        "run_id": ev_rid,
+                        "step_index": step_index,
+                        "delta": delta,
+                    });
+                    if tx
+                        .send(Ok(Event::default().event("token").data(payload.to_string())))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    let stream = futures::stream::unfold(event_rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
 async fn list_runs<S, M, T>(

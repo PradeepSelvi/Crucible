@@ -8,6 +8,7 @@ description = "HTTP/JSON daemon API (crucibled), HITL webhooks, and OpenTelemetr
 [dependencies]
 axum.workspace = true
 crucible-core = { path = "../crucible-core" }
+futures.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

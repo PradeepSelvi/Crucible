@@ -55,6 +55,20 @@ pub trait EventStore: Send + Sync {
 pub trait ModelProvider: Send + Sync {
     fn name(&self) -> &str;
     async fn complete(&self, request: &ModelRequest) -> Result<ModelResponse>;
+
+    /// Streams incremental text deltas as they arrive, returning the final `ModelResponse`.
+    /// Providers without native streaming inherit this default fallback.
+    async fn complete_stream(
+        &self,
+        request: &ModelRequest,
+        on_delta: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Result<ModelResponse> {
+        let resp = self.complete(request).await?;
+        if !resp.content.is_empty() {
+            let _ = on_delta.send(resp.content.clone());
+        }
+        Ok(resp)
+    }
 }
 
 /// Sandboxed or local tool execution backend.

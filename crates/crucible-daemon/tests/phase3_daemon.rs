@@ -302,3 +302,67 @@ async fn daemon_pushes_live_otlp_traces_to_collector() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn daemon_serves_inspector_ui_and_live_sse_stream() {
+    use crucible_daemon::{build_router_with_config, DaemonConfig};
+
+    let store = Arc::new(SqliteEventStore::open_in_memory().unwrap());
+    let model = Arc::new(ScriptedModelProvider::new(
+        "scripted",
+        vec![Ok(ScriptedModelProvider::text_response(
+            "gpt-4o-mini",
+            "Streamed live output!",
+        ))],
+    ));
+    let engine = Arc::new(ExecutionEngine::new(store, model, Arc::new(SimpleEchoTool)));
+    let app = build_router_with_config(
+        engine,
+        AgentConfig::default(),
+        DaemonConfig {
+            api_token: Some("ui-tok".into()),
+            max_concurrent_runs: 4,
+            recover_on_startup: false,
+            otlp_endpoint: None,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Embedded Web Inspector UI is served without auth so operator can enter token in browser
+    let ui_res = client.get(format!("{base}/ui")).send().await.unwrap();
+    assert_eq!(ui_res.status(), 200);
+    let html = ui_res.text().await.unwrap();
+    assert!(html.contains("Execution Kernel Inspector"));
+
+    // Start async run and consume live SSE stream
+    let start_res: Value = client
+        .post(format!("{base}/v1/runs/async"))
+        .bearer_auth("ui-tok")
+        .json(&json!({"prompt": "stream test"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run_id = start_res["run_id"].as_str().unwrap();
+
+    let sse_res = client
+        .get(format!("{base}/v1/runs/{run_id}/stream"))
+        .bearer_auth("ui-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_res.status(), 200);
+    let body = sse_res.text().await.unwrap();
+    assert!(body.contains("event: wal"));
+    assert!(body.contains("event: done"));
+    assert!(body.contains("Streamed live output!"));
+}

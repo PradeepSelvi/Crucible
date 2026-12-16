@@ -1,0 +1,679 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Crucible — Execution Inspector</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #111827;
+      --panel-2: #172033;
+      --border: #243047;
+      --text: #e5edf7;
+      --muted: #8b9bb4;
+      --accent: #38bdf8;
+      --accent-2: #818cf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      height: 54px;
+      padding: 0 18px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0.3px; }
+    .brand-badge {
+      font-size: 11px;
+      font-family: var(--mono);
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .header-actions { display: flex; align-items: center; gap: 8px; }
+    button {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary {
+      background: linear-gradient(135deg, #0284c7, #4f46e5);
+      border-color: transparent;
+      color: #fff;
+    }
+    button.danger { background: rgba(239, 68, 68, 0.15); border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; }
+    button.success { background: rgba(34, 197, 94, 0.16); border-color: rgba(34, 197, 94, 0.45); color: #86efac; }
+    .layout {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 320px 1fr;
+      min-height: 0;
+    }
+    aside {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .aside-top {
+      padding: 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      gap: 6px;
+    }
+    select, input, textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 9px;
+      font-size: 12.5px;
+      font-family: inherit;
+    }
+    select:focus, input:focus, textarea:focus { outline: none; border-color: var(--accent); }
+    .run-list { overflow-y: auto; flex: 1; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+    .run-card {
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      cursor: pointer;
+    }
+    .run-card:hover { border-color: #3b4f75; }
+    .run-card.active { border-color: var(--accent); background: rgba(56, 189, 248, 0.08); }
+    .run-card-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 4px; }
+    .run-agent { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .run-id { font-family: var(--mono); font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+    .pill {
+      font-size: 10.5px;
+      font-family: var(--mono);
+      padding: 2px 7px;
+      border-radius: 999px;
+      text-transform: uppercase;
+      font-weight: 600;
+    }
+    .pill-running { background: rgba(56, 189, 248, 0.16); color: var(--accent); }
+    .pill-suspended { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
+    .pill-completed { background: rgba(34, 197, 94, 0.16); color: #4ade80; }
+    .pill-failed, .pill-budget_exceeded { background: rgba(239, 68, 68, 0.18); color: #f87171; }
+    main {
+      overflow-y: auto;
+      padding: 18px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .empty {
+      margin: auto;
+      text-align: center;
+      color: var(--muted);
+      max-width: 440px;
+    }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .metric {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .metric-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
+    .metric-val { font-size: 18px; font-weight: 700; margin-top: 4px; font-family: var(--mono); }
+    .section {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .section-head {
+      padding: 10px 14px;
+      background: var(--panel-2);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .section-body { padding: 14px; }
+    .hitl-banner {
+      border: 1px solid rgba(245, 158, 11, 0.5);
+      background: rgba(245, 158, 11, 0.08);
+      border-radius: 10px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    pre {
+      margin: 0;
+      font-family: var(--mono);
+      font-size: 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      max-height: 260px;
+      overflow-y: auto;
+    }
+    .stream-box {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.5;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+      min-height: 60px;
+      max-height: 220px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+    }
+    .timeline { display: flex; flex-direction: column; gap: 10px; }
+    .event-item {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--panel-2);
+      padding: 10px 12px;
+    }
+    .event-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 6px;
+      font-size: 12.5px;
+    }
+    .event-type { font-family: var(--mono); font-weight: 700; color: var(--accent); }
+    .event-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); display: flex; gap: 10px; align-items: center; }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 8, 15, 0.72);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: min(640px, 92vw);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-height: 88vh;
+      overflow-y: auto;
+    }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .col { display: flex; flex-direction: column; gap: 4px; flex: 1; }
+    label { font-size: 11.5px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>CRUCIBLE</span>
+      <span class="brand-badge">Execution Kernel Inspector</span>
+    </div>
+    <div class="header-actions">
+      <button onclick="openAuthModal()">API Token</button>
+      <button onclick="refreshRuns()">Refresh</button>
+      <button class="primary" onclick="openNewRunModal()">+ New Run</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside>
+      <div class="aside-top">
+        <select id="statusFilter" onchange="renderRunList()" style="flex:1">
+          <option value="all">All statuses</option>
+          <option value="running">Running</option>
+          <option value="suspended">Suspended (HITL)</option>
+          <option value="completed">Completed</option>
+          <option value="budget_exceeded">Budget Exceeded</option>
+          <option value="failed">Failed</option>
+        </select>
+      </div>
+      <div class="run-list" id="runList"></div>
+    </aside>
+
+    <main id="mainPane">
+      <div class="empty">
+        <h2>No Run Selected</h2>
+        <p>Select a run on the left or click <strong>+ New Run</strong> to stream live LLM output, inspect WAL events, approve HITL actions, or time-travel fork.</p>
+      </div>
+    </main>
+  </div>
+
+  <!-- New Run Modal -->
+  <div class="modal-backdrop" id="newRunModal">
+    <div class="modal">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <strong>Start Durable Agent Run</strong>
+        <button onclick="closeModal('newRunModal')">Close</button>
+      </div>
+      <div class="row">
+        <div class="col"><label>Agent Name</label><input id="nrAgent" value="crucible-agent" /></div>
+        <div class="col"><label>Model</label><input id="nrModel" value="gpt-4o-mini" /></div>
+      </div>
+      <div class="col"><label>System Prompt</label><input id="nrSystem" value="You are a helpful, deterministic AI assistant." /></div>
+      <div class="col"><label>User Prompt</label><textarea id="nrPrompt" rows="3" placeholder="Enter task prompt..."></textarea></div>
+      <div class="row">
+        <div class="col"><label>Max Tokens</label><input id="nrMaxTokens" type="number" value="50000" /></div>
+        <div class="col"><label>Max Cost USD</label><input id="nrMaxCost" type="number" step="0.01" value="1.00" /></div>
+        <div class="col"><label>HITL Approval Tools (comma-sep)</label><input id="nrApprovalTools" placeholder="apply_patch,deploy_prod" /></div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button onclick="closeModal('newRunModal')">Cancel</button>
+        <button class="primary" onclick="submitNewRun()">Launch Async Run</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Fork Modal -->
+  <div class="modal-backdrop" id="forkModal">
+    <div class="modal">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <strong>Time-Travel Fork</strong>
+        <button onclick="closeModal('forkModal')">Close</button>
+      </div>
+      <div class="col"><label>Fork at Step Index</label><input id="fkStep" type="number" min="0" /></div>
+      <div class="col"><label>Modified System Prompt (optional)</label><textarea id="fkPrompt" rows="3" placeholder="Leave blank to keep original system prompt"></textarea></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button onclick="closeModal('forkModal')">Cancel</button>
+        <button class="primary" onclick="submitFork()">Execute Fork</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Auth Modal -->
+  <div class="modal-backdrop" id="authModal">
+    <div class="modal">
+      <strong>Daemon Bearer Token</strong>
+      <p style="margin:0;color:var(--muted);font-size:12.5px">Required only when <code>crucibled</code> is started with <code>--api-token</code> / <code>CRUCIBLE_API_TOKEN</code>.</p>
+      <input id="authTokenInput" type="password" placeholder="Paste bearer token..." />
+      <div style="display:flex;justify-content:flex-end;gap:8px">
+        <button onclick="clearAuthToken()">Clear</button>
+        <button class="primary" onclick="saveAuthToken()">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- JSON Viewer Modal (OTel / Replay) -->
+  <div class="modal-backdrop" id="jsonModal">
+    <div class="modal">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <strong id="jsonModalTitle">Inspector Output</strong>
+        <button onclick="closeModal('jsonModal')">Close</button>
+      </div>
+      <pre id="jsonModalBody"></pre>
+    </div>
+  </div>
+
+  <script>
+    let runs = [];
+    let selectedRunId = null;
+    let streamAbort = null;
+    let liveTokens = "";
+
+    function getToken() { return sessionStorage.getItem("crucible_api_token") || ""; }
+    function openModal(id) { document.getElementById(id).classList.add("open"); }
+    function closeModal(id) { document.getElementById(id).classList.remove("open"); }
+    function openAuthModal() {
+      document.getElementById("authTokenInput").value = getToken();
+      openModal("authModal");
+    }
+    function saveAuthToken() {
+      sessionStorage.setItem("crucible_api_token", document.getElementById("authTokenInput").value.trim());
+      closeModal("authModal");
+      refreshRuns();
+    }
+    function clearAuthToken() {
+      sessionStorage.removeItem("crucible_api_token");
+      closeModal("authModal");
+    }
+
+    async function api(path, opts = {}) {
+      const headers = Object.assign({}, opts.headers || {});
+      const tok = getToken();
+      if (tok) headers["Authorization"] = `Bearer ${tok}`;
+      if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+      const res = await fetch(path, Object.assign({}, opts, { headers }));
+      if (res.status === 401) {
+        openAuthModal();
+        throw new Error("Unauthorized — enter daemon Bearer token");
+      }
+      const txt = await res.text();
+      if (!res.ok) throw new Error(txt || `HTTP ${res.status}`);
+      return txt ? JSON.parse(txt) : null;
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;" }[c]));
+    }
+
+    async function refreshRuns() {
+      try {
+        runs = await api("/v1/runs");
+        renderRunList();
+        if (selectedRunId) await loadRun(selectedRunId, false);
+      } catch (e) { console.error(e); }
+    }
+
+    function renderRunList() {
+      const filter = document.getElementById("statusFilter").value;
+      const list = document.getElementById("runList");
+      const filtered = runs.filter(r => filter === "all" || r.status === filter);
+      list.innerHTML = filtered.map(r => `
+        <div class="run-card ${r.run_id === selectedRunId ? "active" : ""}" onclick="selectRun('${escapeHtml(r.run_id)}')">
+          <div class="run-card-top">
+            <span class="run-agent">${escapeHtml(r.agent_name)}</span>
+            <span class="pill pill-${escapeHtml(r.status)}">${escapeHtml(r.status)}</span>
+          </div>
+          <div class="run-id">${escapeHtml(r.run_id)}</div>
+        </div>
+      `).join("") || `<div style="padding:14px;color:var(--muted);font-size:12.5px">No runs match filter.</div>`;
+    }
+
+    async function selectRun(runId) {
+      selectedRunId = runId;
+      liveTokens = "";
+      renderRunList();
+      await loadRun(runId, true);
+    }
+
+    function computeStats(events) {
+      let promptTok = 0, compTok = 0, totalTok = 0, cost = 0, steps = 0, tools = 0;
+      let finalOutput = null, pendingApproval = null;
+      const resolvedApprovals = new Set();
+      for (const ev of events) {
+        const p = ev.payload || {};
+        if (p.kind === "model_responded") {
+          steps += 1;
+          cost += p.cost_usd || 0;
+          const u = (p.response && p.response.usage) || {};
+          promptTok += u.prompt_tokens || 0;
+          compTok += u.completion_tokens || 0;
+          totalTok += u.total_tokens || 0;
+          if (p.response && p.response.content && (!p.response.tool_calls || p.response.tool_calls.length === 0)) {
+            finalOutput = p.response.content;
+          }
+        } else if (p.kind === "tool_completed") {
+          tools += 1;
+        } else if (p.kind === "human_approval_requested") {
+          pendingApproval = { step: ev.step_index, approval_id: p.approval_id, tool_name: p.tool_name, arguments: p.arguments };
+        } else if (p.kind === "human_approval_received") {
+          resolvedApprovals.add(p.approval_id);
+        } else if (p.kind === "run_completed") {
+          finalOutput = p.final_output;
+        }
+      }
+      if (pendingApproval && resolvedApprovals.has(pendingApproval.approval_id)) {
+        pendingApproval = null;
+      }
+      return { promptTok, compTok, totalTok, cost, steps, tools, finalOutput, pendingApproval };
+    }
+
+    async function loadRun(runId, attachStream) {
+      const details = await api(`/v1/runs/${encodeURIComponent(runId)}`);
+      const { run, events } = details;
+      const stats = computeStats(events);
+      const main = document.getElementById("mainPane");
+
+      const hitlHtml = (run.status === "suspended" && stats.pendingApproval) ? `
+        <div class="hitl-banner">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong>Human-in-the-Loop Approval Required</strong>
+            <span class="pill pill-suspended">Tool: ${escapeHtml(stats.pendingApproval.tool_name)}</span>
+          </div>
+          <div style="font-size:12px;color:var(--muted);font-family:var(--mono)">Approval ID: ${escapeHtml(stats.pendingApproval.approval_id)}</div>
+          <label>Tool Arguments (editable JSON for Modify &amp; Approve)</label>
+          <textarea id="hitlArgs" rows="3" style="font-family:var(--mono)">${escapeHtml(JSON.stringify(stats.pendingApproval.arguments, null, 2))}</textarea>
+          <div class="row" style="justify-content:flex-end">
+            <input id="hitlReason" placeholder="Optional note or rejection reason..." style="flex:1" />
+            <button class="danger" onclick="submitHitl('${escapeHtml(run.run_id)}','${escapeHtml(stats.pendingApproval.approval_id)}','rejected')">Reject</button>
+            <button onclick="submitHitl('${escapeHtml(run.run_id)}','${escapeHtml(stats.pendingApproval.approval_id)}','modified')">Modify &amp; Approve</button>
+            <button class="success" onclick="submitHitl('${escapeHtml(run.run_id)}','${escapeHtml(stats.pendingApproval.approval_id)}','approved')">Approve &amp; Resume</button>
+          </div>
+        </div>
+      ` : "";
+
+      main.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+          <div>
+            <div style="display:flex;align-items:center;gap:10px">
+              <h2 style="margin:0;font-size:18px">${escapeHtml(run.agent_name)}</h2>
+              <span class="pill pill-${escapeHtml(run.status)}">${escapeHtml(run.status)}</span>
+            </div>
+            <div style="font-family:var(--mono);font-size:12px;color:var(--muted);margin-top:3px">${escapeHtml(run.run_id)}</div>
+          </div>
+          <div class="row">
+            ${run.status === "running" ? `<button onclick="resumeCurrent('${escapeHtml(run.run_id)}')">Resume</button>` : ""}
+            <button onclick="runOfflineReplay('${escapeHtml(run.run_id)}')">Offline Replay</button>
+            <button onclick="openForkModal(0)">Fork Run</button>
+            <button onclick="viewOtel('${escapeHtml(run.run_id)}')">OTel Spans</button>
+            <button onclick="downloadExport('${escapeHtml(run.run_id)}')">Export WAL</button>
+          </div>
+        </div>
+
+        ${hitlHtml}
+
+        <div class="metrics">
+          <div class="metric"><div class="metric-label">Model Steps</div><div class="metric-val">${stats.steps}</div></div>
+          <div class="metric"><div class="metric-label">Tool Calls</div><div class="metric-val">${stats.tools}</div></div>
+          <div class="metric"><div class="metric-label">Total Tokens</div><div class="metric-val">${stats.totalTok}</div></div>
+          <div class="metric"><div class="metric-label">Cost (USD)</div><div class="metric-val">$${stats.cost.toFixed(4)}</div></div>
+          <div class="metric"><div class="metric-label">WAL Events</div><div class="metric-val">${events.length}</div></div>
+        </div>
+
+        <div class="section">
+          <div class="section-head">
+            <span>Output / Live Token Stream</span>
+            <span style="font-family:var(--mono);font-size:11px;color:var(--muted)" id="streamStatus">${run.status === "running" ? "streaming..." : "idle"}</span>
+          </div>
+          <div class="section-body">
+            <div class="stream-box" id="streamBox">${escapeHtml(liveTokens || stats.finalOutput || "(waiting for model output...)")}</div>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-head"><span>Append-Only WAL Event Timeline</span></div>
+          <div class="section-body timeline">
+            ${events.map(ev => `
+              <div class="event-item">
+                <div class="event-head">
+                  <div>
+                    <span class="event-type">${escapeHtml(ev.event_type)}</span>
+                    <span style="font-family:var(--mono);font-size:11.5px;color:var(--muted);margin-left:8px">step ${ev.step_index} • #${ev.event_id}</span>
+                  </div>
+                  <div class="event-meta">
+                    <span title="${escapeHtml(ev.idempotency_key)}">key:${escapeHtml(ev.idempotency_key.slice(0, 12))}…</span>
+                    <button onclick="openForkModal(${ev.step_index})">Fork @ ${ev.step_index}</button>
+                  </div>
+                </div>
+                <pre>${escapeHtml(JSON.stringify(ev.payload, null, 2))}</pre>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `;
+
+      if (attachStream && run.status === "running") {
+        attachRunStream(runId);
+      }
+    }
+
+    async function attachRunStream(runId) {
+      if (streamAbort) streamAbort.abort();
+      streamAbort = new AbortController();
+      const headers = {};
+      if (getToken()) headers["Authorization"] = `Bearer ${getToken()}`;
+      try {
+        const res = await fetch(`/v1/runs/${encodeURIComponent(runId)}/stream`, { headers, signal: streamAbort.signal });
+        if (!res.ok || !res.body) return;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const frames = buf.split("\n\n");
+          buf = frames.pop() || "";
+          for (const frame of frames) {
+            let evName = "message", dataLine = "";
+            for (const line of frame.split("\n")) {
+              if (line.startsWith("event:")) evName = line.slice(6).trim();
+              if (line.startsWith("data:")) dataLine += line.slice(5).trim();
+            }
+            if (!dataLine) continue;
+            if (evName === "token") {
+              const obj = JSON.parse(dataLine);
+              liveTokens += obj.delta || "";
+              const box = document.getElementById("streamBox");
+              if (box) { box.textContent = liveTokens; box.scrollTop = box.scrollHeight; }
+            } else if (evName === "wal" || evName === "done") {
+              await refreshRuns();
+              if (evName === "done") return;
+            }
+          }
+        }
+      } catch (e) {
+        if (e.name !== "AbortError") console.error("stream error:", e);
+      }
+    }
+
+    function openNewRunModal() { openModal("newRunModal"); }
+    async function submitNewRun() {
+      const prompt = document.getElementById("nrPrompt").value.trim();
+      if (!prompt) return alert("Prompt is required");
+      const toolsRaw = document.getElementById("nrApprovalTools").value.trim();
+      const tools = toolsRaw ? toolsRaw.split(",").map(s => s.trim()).filter(Boolean) : [];
+      const res = await api("/v1/runs/async", {
+        method: "POST",
+        body: JSON.stringify({
+          agent_name: document.getElementById("nrAgent").value.trim() || "crucible-agent",
+          model: document.getElementById("nrModel").value.trim() || "gpt-4o-mini",
+          system_prompt: document.getElementById("nrSystem").value,
+          prompt,
+          tools_requiring_approval: tools,
+          budget: {
+            max_tokens: Number(document.getElementById("nrMaxTokens").value) || 50000,
+            max_cost_usd: Number(document.getElementById("nrMaxCost").value) || 1.0
+          }
+        })
+      });
+      closeModal("newRunModal");
+      await refreshRuns();
+      await selectRun(res.run_id);
+    }
+
+    async function submitHitl(runId, approvalId, mode) {
+      const reason = document.getElementById("hitlReason").value.trim();
+      let decision;
+      if (mode === "approved") {
+        decision = { decision: "approved", reviewer: "ui-operator", note: reason || undefined };
+      } else if (mode === "rejected") {
+        decision = { decision: "rejected", reviewer: "ui-operator", reason: reason || "rejected in inspector UI" };
+      } else {
+        const parsed = JSON.parse(document.getElementById("hitlArgs").value);
+        decision = { decision: "modified", reviewer: "ui-operator", new_arguments: parsed };
+      }
+      await api(`/v1/runs/${encodeURIComponent(runId)}/approve`, {
+        method: "POST",
+        body: JSON.stringify({ approval_id: approvalId, decision, auto_resume: true })
+      });
+      await refreshRuns();
+    }
+
+    async function resumeCurrent(runId) {
+      await api(`/v1/runs/${encodeURIComponent(runId)}/resume`, { method: "POST" });
+      await refreshRuns();
+    }
+
+    async function runOfflineReplay(runId) {
+      const out = await api(`/v1/runs/${encodeURIComponent(runId)}/replay`, {
+        method: "POST",
+        body: JSON.stringify({})
+      });
+      document.getElementById("jsonModalTitle").textContent = `Offline Replay (${out.elapsed_ms} ms)`;
+      document.getElementById("jsonModalBody").textContent = JSON.stringify(out, null, 2);
+      openModal("jsonModal");
+    }
+
+    function openForkModal(stepIdx) {
+      document.getElementById("fkStep").value = stepIdx;
+      document.getElementById("fkPrompt").value = "";
+      openModal("forkModal");
+    }
+    async function submitFork() {
+      if (!selectedRunId) return;
+      const fork_at = Number(document.getElementById("fkStep").value);
+      const fork_prompt = document.getElementById("fkPrompt").value.trim() || null;
+      const out = await api(`/v1/runs/${encodeURIComponent(selectedRunId)}/replay`, {
+        method: "POST",
+        body: JSON.stringify({ fork_at, fork_prompt })
+      });
+      closeModal("forkModal");
+      await refreshRuns();
+      await selectRun(out.executed_run_id);
+    }
+
+    async function viewOtel(runId) {
+      const otel = await api(`/v1/runs/${encodeURIComponent(runId)}/otel`);
+      document.getElementById("jsonModalTitle").textContent = "OpenTelemetry Spans (OTLP JSON)";
+      document.getElementById("jsonModalBody").textContent = JSON.stringify(otel, null, 2);
+      openModal("jsonModal");
+    }
+
+    async function downloadExport(runId) {
+      const data = await api(`/v1/runs/${encodeURIComponent(runId)}/export`);
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `crucible-${runId}.json`;
+      a.click();
+    }
+
+    refreshRuns();
+    setInterval(refreshRuns, 5000);
+  </script>
+</body>
+</html>

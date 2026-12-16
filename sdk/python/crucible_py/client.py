@@ -219,3 +219,26 @@ class CrucibleClient:
 
     def export_otel(self, run_id: str) -> Dict[str, Any]:
         return self._request("GET", f"/v1/runs/{run_id}/otel")
+
+    def stream_run(self, run_id: str):
+        """Yields parsed SSE frames `{event, data}` from `GET /v1/runs/{run_id}/stream`."""
+        url = f"{self.base_url}/v1/runs/{run_id}/stream"
+        headers: Dict[str, str] = {}
+        if self.api_token:
+            headers["Authorization"] = f"Bearer {self.api_token}"
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            ev_name = "message"
+            data_parts: List[str] = []
+            for raw_line in resp:
+                line = raw_line.decode("utf-8").rstrip("\r\n")
+                if not line:
+                    if data_parts:
+                        yield {"event": ev_name, "data": json.loads("\n".join(data_parts))}
+                        ev_name = "message"
+                        data_parts = []
+                    continue
+                if line.startswith("event:"):
+                    ev_name = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_parts.append(line[5:].strip())

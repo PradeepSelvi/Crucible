@@ -172,4 +172,42 @@ export class CrucibleClient {
   async exportOtel(runId: string): Promise<Record<string, unknown>> {
     return this.request("GET", `/v1/runs/${encodeURIComponent(runId)}/otel`);
   }
+
+  async streamRun(
+    runId: string,
+    onEvent: (event: { event: string; data: Record<string, unknown> }) => void
+  ): Promise<void> {
+    const headers: Record<string, string> = {};
+    if (this.apiToken) {
+      headers["Authorization"] = `Bearer ${this.apiToken}`;
+    }
+    const resp = await fetch(`${this.baseUrl}/v1/runs/${encodeURIComponent(runId)}/stream`, {
+      headers,
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    if (!resp.ok || !resp.body) {
+      throw new CrucibleClientError(resp.status, await resp.text());
+    }
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const frames = buf.split("\n\n");
+      buf = frames.pop() ?? "";
+      for (const frame of frames) {
+        let evName = "message";
+        let dataLine = "";
+        for (const line of frame.split("\n")) {
+          if (line.startsWith("event:")) evName = line.slice(6).trim();
+          if (line.startsWith("data:")) dataLine += line.slice(5).trim();
+        }
+        if (dataLine) {
+          onEvent({ event: evName, data: JSON.parse(dataLine) as Record<string, unknown> });
+        }
+      }
+    }
+  }
 }

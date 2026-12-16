@@ -58,6 +58,13 @@ crucible replay <run_id> --fork-at 4 --prompt "Updated system instructions"
 crucible export <run_id> --otel
 ```
 
+### Launch the Embedded Web Inspector UI
+
+```bash
+cargo run --bin crucible -- ui --open
+# Opens http://127.0.0.1:7420/ui with live SSE token streaming, HITL approvals, and time-travel forking
+```
+
 ### Start the Daemon (`crucibled`) & Use Python SDK
 
 ```bash

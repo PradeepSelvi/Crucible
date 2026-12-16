@@ -121,6 +121,18 @@ struct HydratedState {
     event_count: usize,
 }
 
+/// Real-time event emitted by `ExecutionEngine::subscribe()` for SSE/UI streaming.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "stream_type", rename_all = "snake_case")]
+pub enum KernelStreamEvent {
+    Wal { event: EventRecord },
+    TokenDelta {
+        run_id: String,
+        step_index: u64,
+        delta: String,
+    },
+}
+
 /// Durable execution kernel driving agent state transitions against an `EventStore`.
 pub struct ExecutionEngine<S, M, T>
 where
@@ -131,6 +143,7 @@ where
     store: Arc<S>,
     model: Arc<M>,
     tools: Arc<T>,
+    stream_tx: tokio::sync::broadcast::Sender<KernelStreamEvent>,
 }
 
 impl<S, M, T> ExecutionEngine<S, M, T>
@@ -140,15 +153,30 @@ where
     T: ToolExecutor,
 {
     pub fn new(store: Arc<S>, model: Arc<M>, tools: Arc<T>) -> Self {
+        let (stream_tx, _) = tokio::sync::broadcast::channel(512);
         Self {
             store,
             model,
             tools,
+            stream_tx,
         }
     }
 
     pub fn store(&self) -> &Arc<S> {
         &self.store
+    }
+
+    /// Subscribes to live WAL commits and token streaming deltas across all runs.
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<KernelStreamEvent> {
+        self.stream_tx.subscribe()
+    }
+
+    async fn emit_event(&self, event: NewEvent) -> Result<EventRecord> {
+        let record = self.store.append_event(event).await?;
+        let _ = self.stream_tx.send(KernelStreamEvent::Wal {
+            event: record.clone(),
+        });
+        Ok(record)
     }
 
     /// Persists the initial `RunRecord` and `RunStarted` event without driving execution yet.
@@ -174,16 +202,15 @@ where
             model: config.model.clone(),
         };
         let key = compute_idempotency_key(&run_id, 0, "RunStarted", "{}");
-        self.store
-            .append_event(NewEvent {
-                run_id: run_id.clone(),
-                step_index: 0,
-                event_type: EventType::RunStarted,
-                idempotency_key: key,
-                payload,
-                timestamp_ms: now,
-            })
-            .await?;
+        self.emit_event(NewEvent {
+            run_id: run_id.clone(),
+            step_index: 0,
+            event_type: EventType::RunStarted,
+            idempotency_key: key,
+            payload,
+            timestamp_ms: now,
+        })
+        .await?;
 
         info!(run_id = %run_id, "enqueued durable run");
         Ok(run_id)
@@ -279,19 +306,18 @@ where
 
         let key = compute_idempotency_key(run_id, step_index, "HumanApprovalReceived", approval_id);
         let now = Utc::now().timestamp_millis();
-        self.store
-            .append_event(NewEvent {
-                run_id: run_id.to_string(),
-                step_index,
-                event_type: EventType::HumanApprovalReceived,
-                idempotency_key: key,
-                payload: EventPayload::HumanApprovalReceived {
-                    approval_id: approval_id.to_string(),
-                    decision,
-                },
-                timestamp_ms: now,
-            })
-            .await?;
+        self.emit_event(NewEvent {
+            run_id: run_id.to_string(),
+            step_index,
+            event_type: EventType::HumanApprovalReceived,
+            idempotency_key: key,
+            payload: EventPayload::HumanApprovalReceived {
+                approval_id: approval_id.to_string(),
+                decision,
+            },
+            timestamp_ms: now,
+        })
+        .await?;
 
         Ok(())
     }
@@ -393,16 +419,15 @@ where
                         ev.event_type.as_str(),
                         &canonical_json(&serde_json::to_value(&payload)?),
                     );
-                    self.store
-                        .append_event(NewEvent {
-                            run_id: forked_run_id.clone(),
-                            step_index: ev.step_index,
-                            event_type: ev.event_type,
-                            idempotency_key: new_key,
-                            payload,
-                            timestamp_ms: ev.timestamp_ms,
-                        })
-                        .await?;
+                    self.emit_event(NewEvent {
+                        run_id: forked_run_id.clone(),
+                        step_index: ev.step_index,
+                        event_type: ev.event_type,
+                        idempotency_key: new_key,
+                        payload,
+                        timestamp_ms: ev.timestamp_ms,
+                    })
+                    .await?;
                 }
 
                 let outcome = self.drive_run(&forked_run_id, &effective_cfg).await?;
@@ -528,21 +553,20 @@ where
                             &approval_id,
                         );
                         let now = Utc::now().timestamp_millis();
-                        self.store
-                            .append_event(NewEvent {
-                                run_id: run_id.to_string(),
-                                step_index: step_idx,
-                                event_type: EventType::HumanApprovalRequested,
-                                idempotency_key: key,
-                                payload: EventPayload::HumanApprovalRequested {
-                                    approval_id: approval_id.clone(),
-                                    call_id: call.id.clone(),
-                                    tool_name: call.name.clone(),
-                                    arguments: call.arguments.clone(),
-                                },
-                                timestamp_ms: now,
-                            })
-                            .await?;
+                        self.emit_event(NewEvent {
+                            run_id: run_id.to_string(),
+                            step_index: step_idx,
+                            event_type: EventType::HumanApprovalRequested,
+                            idempotency_key: key,
+                            payload: EventPayload::HumanApprovalRequested {
+                                approval_id: approval_id.clone(),
+                                call_id: call.id.clone(),
+                                tool_name: call.name.clone(),
+                                arguments: call.arguments.clone(),
+                            },
+                            timestamp_ms: now,
+                        })
+                        .await?;
                         self.store
                             .update_run_status(run_id, RunStatus::Suspended, now)
                             .await?;
@@ -586,18 +610,17 @@ where
                         "RunCompleted",
                         &last_msg.content,
                     );
-                    self.store
-                        .append_event(NewEvent {
-                            run_id: run_id.to_string(),
-                            step_index: state.next_step_index,
-                            event_type: EventType::RunCompleted,
-                            idempotency_key: done_key,
-                            payload: EventPayload::RunCompleted {
-                                final_output: last_msg.content.clone(),
-                            },
-                            timestamp_ms: done_now,
-                        })
-                        .await?;
+                    self.emit_event(NewEvent {
+                        run_id: run_id.to_string(),
+                        step_index: state.next_step_index,
+                        event_type: EventType::RunCompleted,
+                        idempotency_key: done_key,
+                        payload: EventPayload::RunCompleted {
+                            final_output: last_msg.content.clone(),
+                        },
+                        timestamp_ms: done_now,
+                    })
+                    .await?;
                     self.store
                         .update_run_status(run_id, RunStatus::Completed, done_now)
                         .await?;
@@ -642,18 +665,17 @@ where
                 &canonical_json(&serde_json::to_value(&model_req)?),
             );
             if self.store.find_by_idempotency_key(&req_key).await?.is_none() {
-                self.store
-                    .append_event(NewEvent {
-                        run_id: run_id.to_string(),
-                        step_index: step_idx,
-                        event_type: EventType::ModelRequested,
-                        idempotency_key: req_key,
-                        payload: EventPayload::ModelRequested {
-                            request: model_req.clone(),
-                        },
-                        timestamp_ms: now,
-                    })
-                    .await?;
+                self.emit_event(NewEvent {
+                    run_id: run_id.to_string(),
+                    step_index: step_idx,
+                    event_type: EventType::ModelRequested,
+                    idempotency_key: req_key,
+                    payload: EventPayload::ModelRequested {
+                        request: model_req.clone(),
+                    },
+                    timestamp_ms: now,
+                })
+                .await?;
             }
 
             let resp_key = compute_idempotency_key(run_id, step_idx, "ModelResponded", &config.model);
@@ -663,7 +685,7 @@ where
                 cached
             } else {
                 match self
-                    .complete_with_retry(&model_req, &config.retry_policy)
+                    .complete_with_retry(run_id, step_idx, &model_req, &config.retry_policy)
                     .await
                 {
                     Ok(resp) => {
@@ -675,37 +697,35 @@ where
                             )
                         });
                         let resp_now = Utc::now().timestamp_millis();
-                        self.store
-                            .append_event(NewEvent {
-                                run_id: run_id.to_string(),
-                                step_index: step_idx,
-                                event_type: EventType::ModelResponded,
-                                idempotency_key: resp_key,
-                                payload: EventPayload::ModelResponded {
-                                    response: resp.clone(),
-                                    cost_usd: cost,
-                                },
-                                timestamp_ms: resp_now,
-                            })
-                            .await?;
+                        self.emit_event(NewEvent {
+                            run_id: run_id.to_string(),
+                            step_index: step_idx,
+                            event_type: EventType::ModelResponded,
+                            idempotency_key: resp_key,
+                            payload: EventPayload::ModelResponded {
+                                response: resp.clone(),
+                                cost_usd: cost,
+                            },
+                            timestamp_ms: resp_now,
+                        })
+                        .await?;
                         (resp, cost)
                     }
                     Err(err) => {
                         let fail_now = Utc::now().timestamp_millis();
                         let fail_key =
                             compute_idempotency_key(run_id, step_idx, "RunFailed", &err.to_string());
-                        self.store
-                            .append_event(NewEvent {
-                                run_id: run_id.to_string(),
-                                step_index: step_idx,
-                                event_type: EventType::RunFailed,
-                                idempotency_key: fail_key,
-                                payload: EventPayload::RunFailed {
-                                    error: err.to_string(),
-                                },
-                                timestamp_ms: fail_now,
-                            })
-                            .await?;
+                        self.emit_event(NewEvent {
+                            run_id: run_id.to_string(),
+                            step_index: step_idx,
+                            event_type: EventType::RunFailed,
+                            idempotency_key: fail_key,
+                            payload: EventPayload::RunFailed {
+                                error: err.to_string(),
+                            },
+                            timestamp_ms: fail_now,
+                        })
+                        .await?;
                         self.store
                             .update_run_status(run_id, RunStatus::Failed, fail_now)
                             .await?;
@@ -738,18 +758,17 @@ where
                     "RunCompleted",
                     &response.content,
                 );
-                self.store
-                    .append_event(NewEvent {
-                        run_id: run_id.to_string(),
-                        step_index: step_idx + 1,
-                        event_type: EventType::RunCompleted,
-                        idempotency_key: done_key,
-                        payload: EventPayload::RunCompleted {
-                            final_output: response.content.clone(),
-                        },
-                        timestamp_ms: done_now,
-                    })
-                    .await?;
+                self.emit_event(NewEvent {
+                    run_id: run_id.to_string(),
+                    step_index: step_idx + 1,
+                    event_type: EventType::RunCompleted,
+                    idempotency_key: done_key,
+                    payload: EventPayload::RunCompleted {
+                        final_output: response.content.clone(),
+                    },
+                    timestamp_ms: done_now,
+                })
+                .await?;
                 self.store
                     .update_run_status(run_id, RunStatus::Completed, done_now)
                     .await?;
@@ -787,20 +806,19 @@ where
             .await?
             .is_none()
         {
-            self.store
-                .append_event(NewEvent {
-                    run_id: run_id.to_string(),
-                    step_index: step_idx,
-                    event_type: EventType::ToolRequested,
-                    idempotency_key: tool_req_key,
-                    payload: EventPayload::ToolRequested {
-                        call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        arguments: call.arguments.clone(),
-                    },
-                    timestamp_ms: Utc::now().timestamp_millis(),
-                })
-                .await?;
+            self.emit_event(NewEvent {
+                run_id: run_id.to_string(),
+                step_index: step_idx,
+                event_type: EventType::ToolRequested,
+                idempotency_key: tool_req_key,
+                payload: EventPayload::ToolRequested {
+                    call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                },
+                timestamp_ms: Utc::now().timestamp_millis(),
+            })
+            .await?;
         }
 
         // Strict idempotency check per TRD:
@@ -857,22 +875,21 @@ where
             &call.name,
             &canonical_json(&call.arguments),
         );
-        self.store
-            .append_event(NewEvent {
-                run_id: run_id.to_string(),
-                step_index: step_idx,
-                event_type: EventType::ToolCompleted,
-                idempotency_key: key,
-                payload: EventPayload::ToolCompleted {
-                    call_id: call.id.clone(),
-                    tool_name: call.name.clone(),
-                    output,
-                    is_error,
-                    duration_ms,
-                },
-                timestamp_ms: Utc::now().timestamp_millis(),
-            })
-            .await?;
+        self.emit_event(NewEvent {
+            run_id: run_id.to_string(),
+            step_index: step_idx,
+            event_type: EventType::ToolCompleted,
+            idempotency_key: key,
+            payload: EventPayload::ToolCompleted {
+                call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                output,
+                is_error,
+                duration_ms,
+            },
+            timestamp_ms: Utc::now().timestamp_millis(),
+        })
+        .await?;
         Ok(())
     }
 
@@ -887,18 +904,17 @@ where
         warn!(run_id = %run_id, reason = %reason, "budget circuit breaker tripped");
         let now = Utc::now().timestamp_millis();
         let key = compute_idempotency_key(run_id, step_idx, "BudgetExceeded", reason);
-        self.store
-            .append_event(NewEvent {
-                run_id: run_id.to_string(),
-                step_index: step_idx,
-                event_type: EventType::BudgetExceeded,
-                idempotency_key: key,
-                payload: EventPayload::BudgetExceeded {
-                    reason: reason.to_string(),
-                },
-                timestamp_ms: now,
-            })
-            .await?;
+        self.emit_event(NewEvent {
+            run_id: run_id.to_string(),
+            step_index: step_idx,
+            event_type: EventType::BudgetExceeded,
+            idempotency_key: key,
+            payload: EventPayload::BudgetExceeded {
+                reason: reason.to_string(),
+            },
+            timestamp_ms: now,
+        })
+        .await?;
         self.store
             .update_run_status(run_id, RunStatus::BudgetExceeded, now)
             .await?;
@@ -917,13 +933,31 @@ where
 
     async fn complete_with_retry(
         &self,
+        run_id: &str,
+        step_idx: u64,
         request: &ModelRequest,
         policy: &RetryPolicy,
     ) -> Result<ModelResponse> {
         let mut attempt = 0u32;
         let mut backoff_ms = policy.initial_backoff_ms.max(10);
         loop {
-            match self.model.complete(request).await {
+            let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel();
+            let stream_tx = self.stream_tx.clone();
+            let rid = run_id.to_string();
+            let fwd = tokio::spawn(async move {
+                while let Some(delta) = delta_rx.recv().await {
+                    let _ = stream_tx.send(KernelStreamEvent::TokenDelta {
+                        run_id: rid.clone(),
+                        step_index: step_idx,
+                        delta,
+                    });
+                }
+            });
+
+            let res = self.model.complete_stream(request, delta_tx).await;
+            let _ = fwd.await;
+
+            match res {
                 Ok(resp) => return Ok(resp),
                 Err(err) => {
                     let msg = err.to_string().to_ascii_lowercase();

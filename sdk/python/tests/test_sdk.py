@@ -12,6 +12,13 @@ class _MockDaemonHandler(BaseHTTPRequestHandler):
             self._json(200, {"status": "ok", "service": "crucibled"})
         elif self.path == "/v1/runs/run-1/otel":
             self._json(200, {"resourceSpans": [{"scopeSpans": [{"spans": [{"name": "crucible.RunStarted"}]}]}]})
+        elif self.path == "/v1/runs/run-1/stream":
+            sse = b'event: token\ndata: {"delta":"Hi"}\n\nevent: done\ndata: {}\n\n'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(sse)))
+            self.end_headers()
+            self.wfile.write(sse)
         else:
             self._json(404, {"error": "not found"})
 
@@ -87,6 +94,9 @@ class TestCruciblePythonSdk(unittest.TestCase):
             self.assertEqual(replay.final_output, "Hello from crucibled")
             otel = client.export_otel("run-1")
             self.assertTrue(len(otel["resourceSpans"]) == 1)
+            frames = list(client.stream_run("run-1"))
+            self.assertEqual(frames[0]["event"], "token")
+            self.assertEqual(frames[0]["data"]["delta"], "Hi")
         finally:
             server.shutdown()
             server.server_close()

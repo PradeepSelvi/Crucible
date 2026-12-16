@@ -6,8 +6,8 @@ use crucible_core::{
 };
 use crucible_llm::{
     AnthropicProvider, HybridRouter, OllamaProvider, OpenAiProvider, RoutingPolicy,
-    ScriptedModelProvider,
 };
+use crucible_core::{Role, TokenUsage};
 use crucible_mcp::{McpClient, McpServerSpec};
 use crucible_sandbox::{CapabilityManifestFile, SandboxedToolExecutor};
 use std::collections::HashMap;
@@ -33,6 +33,58 @@ impl ModelProvider for DynModelProvider {
 
     async fn complete(&self, request: &ModelRequest) -> CoreResult<ModelResponse> {
         self.0.complete(request).await
+    }
+
+    async fn complete_stream(
+        &self,
+        request: &ModelRequest,
+        on_delta: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> CoreResult<ModelResponse> {
+        self.0.complete_stream(request, on_delta).await
+    }
+}
+
+struct InteractiveMockProvider;
+
+#[async_trait]
+impl ModelProvider for InteractiveMockProvider {
+    fn name(&self) -> &str {
+        "mock"
+    }
+
+    async fn complete(&self, request: &ModelRequest) -> CoreResult<ModelResponse> {
+        let last_user = request
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .map(|m| m.content.as_str())
+            .unwrap_or("");
+        Ok(ModelResponse {
+            provider: "mock".to_string(),
+            model: request.model.clone(),
+            content: format!("Crucible offline mock response for: {last_user}"),
+            tool_calls: Vec::new(),
+            usage: TokenUsage {
+                prompt_tokens: 24,
+                completion_tokens: 18,
+                total_tokens: 42,
+            },
+            cost_usd: Some(0.0),
+        })
+    }
+
+    async fn complete_stream(
+        &self,
+        request: &ModelRequest,
+        on_delta: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> CoreResult<ModelResponse> {
+        let resp = self.complete(request).await?;
+        for word in resp.content.split_inclusive(' ') {
+            let _ = on_delta.send(word.to_string());
+            tokio::time::sleep(std::time::Duration::from_millis(12)).await;
+        }
+        Ok(resp)
     }
 }
 
@@ -74,13 +126,7 @@ pub fn build_provider(
             };
             Arc::new(HybridRouter::new(local, cloud, policy))
         }
-        ProviderKind::Mock => Arc::new(ScriptedModelProvider::new(
-            "mock",
-            vec![Ok(ScriptedModelProvider::text_response(
-                model,
-                "Mock response from Crucible offline provider.",
-            ))],
-        )),
+        ProviderKind::Mock => Arc::new(InteractiveMockProvider),
     };
     Arc::new(DynModelProvider(inner))
 }
