@@ -1,20 +1,15 @@
+mod runtime;
+
 use anyhow::Context;
-use async_trait::async_trait;
 use clap::{Parser, Subcommand, ValueEnum};
 use crucible_core::{
-    AgentConfig, BudgetConfig, CompositeToolExecutor, EventStore, ExecutionEngine, ExportedRun,
-    HumanApprovalDecision, ModelProvider, ModelRequest, ModelResponse, Result as CoreResult,
-    ToolExecutor,
+    AgentConfig, BudgetConfig, EventStore, ExecutionEngine, ExportedRun, HumanApprovalDecision,
 };
-use crucible_daemon::{events_to_otel_json, DaemonConfig};
-use crucible_llm::{
-    AnthropicProvider, HybridRouter, OllamaProvider, OpenAiProvider, RoutingPolicy,
-    ScriptedModelProvider,
-};
-use crucible_mcp::{McpClient, McpServer, McpServerSpec};
-use crucible_sandbox::{CapabilityManifestFile, SandboxedToolExecutor};
+use crucible_daemon::{events_to_otel_json, push_otel_traces, DaemonConfig};
+use crucible_mcp::McpServer;
 use crucible_store::SqliteEventStore;
-use std::collections::{HashMap, HashSet};
+use runtime::{build_executor, build_provider, ProviderKind};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,15 +31,6 @@ struct Cli {
 
     #[command(subcommand)]
     command: Commands,
-}
-
-#[derive(Clone, ValueEnum)]
-enum ProviderKind {
-    Openai,
-    Anthropic,
-    Ollama,
-    Hybrid,
-    Mock,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -82,6 +68,8 @@ enum Commands {
         max_steps: Option<u64>,
         #[arg(long = "approve-tool")]
         approve_tools: Vec<String>,
+        #[arg(long)]
+        otlp_endpoint: Option<String>,
     },
     /// Resume an interrupted or approved run from its WAL
     Resume {
@@ -144,17 +132,19 @@ enum Commands {
     },
     /// Inspect a run's status and full event WAL
     Inspect { run_id: String },
-    /// Export a run's WAL (or OpenTelemetry spans JSON with --otel)
+    /// Export a run's WAL (or OpenTelemetry spans JSON with --otel, or push to --push)
     Export {
         run_id: String,
         #[arg(long)]
         out: Option<PathBuf>,
         #[arg(long)]
         otel: bool,
+        #[arg(long)]
+        push: Option<String>,
     },
     /// Import an exported run JSON into the local WAL store for offline replay
     Import { file: PathBuf },
-    /// Run Crucible as an MCP stdio server or daemon
+    /// Run Crucible as an MCP stdio server
     Mcp {
         #[command(subcommand)]
         action: McpCommands,
@@ -179,6 +169,8 @@ enum Commands {
         max_concurrent_runs: usize,
         #[arg(long)]
         no_recover: bool,
+        #[arg(long)]
+        otlp_endpoint: Option<String>,
     },
 }
 
@@ -194,119 +186,6 @@ enum McpCommands {
         #[arg(long)]
         strict: bool,
     },
-}
-
-struct DynModelProvider(Arc<dyn ModelProvider>);
-
-#[async_trait]
-impl ModelProvider for DynModelProvider {
-    fn name(&self) -> &str {
-        self.0.name()
-    }
-
-    async fn complete(&self, request: &ModelRequest) -> CoreResult<ModelResponse> {
-        self.0.complete(request).await
-    }
-}
-
-fn build_provider(kind: &ProviderKind, model: &str, base_url: Option<&str>) -> Arc<DynModelProvider> {
-    let inner: Arc<dyn ModelProvider> = match kind {
-        ProviderKind::Openai => {
-            let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
-            match base_url {
-                Some(u) => Arc::new(OpenAiProvider::with_base_url("openai", u, key)),
-                None => Arc::new(OpenAiProvider::new(key)),
-            }
-        }
-        ProviderKind::Anthropic => {
-            let key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_default();
-            match base_url {
-                Some(u) => Arc::new(AnthropicProvider::with_base_url(u, key)),
-                None => Arc::new(AnthropicProvider::new(key)),
-            }
-        }
-        ProviderKind::Ollama => {
-            let url = base_url.unwrap_or("http://127.0.0.1:11434");
-            Arc::new(OllamaProvider::new(url))
-        }
-        ProviderKind::Hybrid => {
-            let local = Arc::new(OllamaProvider::new(
-                base_url.unwrap_or("http://127.0.0.1:11434"),
-            ));
-            let cloud_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
-            let cloud = Arc::new(OpenAiProvider::new(cloud_key));
-            let policy = RoutingPolicy {
-                local_model: std::env::var("CRUCIBLE_LOCAL_MODEL")
-                    .unwrap_or_else(|_| "llama3.2".to_string()),
-                cloud_model: model.to_string(),
-                ..Default::default()
-            };
-            Arc::new(HybridRouter::new(local, cloud, policy))
-        }
-        ProviderKind::Mock => Arc::new(ScriptedModelProvider::new(
-            "mock",
-            vec![Ok(ScriptedModelProvider::text_response(
-                model,
-                "Mock response from Crucible offline provider.",
-            ))],
-        )),
-    };
-    Arc::new(DynModelProvider(inner))
-}
-
-async fn build_executor(
-    manifest_path: Option<&PathBuf>,
-    strict: bool,
-) -> anyhow::Result<Arc<CompositeToolExecutor>> {
-    let (manifest, base_dir) = match manifest_path {
-        Some(p) => {
-            let m = CapabilityManifestFile::from_file(p)?;
-            let dir = p
-                .parent()
-                .map(|d| d.to_path_buf())
-                .unwrap_or_else(|| PathBuf::from("."));
-            (m, dir)
-        }
-        None => (CapabilityManifestFile::default(), PathBuf::from(".")),
-    };
-
-    let mut secrets = HashMap::new();
-    for spec in manifest.tool.values() {
-        for secret_name in &spec.secrets {
-            if let Ok(val) = std::env::var(secret_name) {
-                secrets.insert(secret_name.clone(), val);
-            }
-        }
-    }
-
-    let mcp_specs = manifest.mcp.clone();
-    let mut exec = SandboxedToolExecutor::new(manifest, base_dir, secrets, strict)?;
-    exec.start_proxy().await?;
-
-    let mut backends: Vec<Arc<dyn ToolExecutor>> = vec![Arc::new(exec)];
-    for (name, mspec) in mcp_specs {
-        let mut allowed_env = HashMap::new();
-        for secret_name in &mspec.secrets {
-            if let Ok(val) = std::env::var(secret_name) {
-                allowed_env.insert(secret_name.clone(), val);
-            }
-        }
-        let client = McpClient::connect(McpServerSpec {
-            name,
-            command: mspec.command,
-            args: mspec.args,
-            allowed_env,
-            fs_read: mspec.fs_read,
-            fs_write: mspec.fs_write,
-            http_allow: mspec.http_allow,
-            max_memory_mb: mspec.max_memory_mb,
-            timeout_ms: mspec.timeout_ms,
-        })
-        .await?;
-        backends.push(Arc::new(client));
-    }
-
-    Ok(Arc::new(CompositeToolExecutor::new(backends)))
 }
 
 fn init_tracing(json_logs: bool) {
@@ -346,10 +225,11 @@ async fn main() -> anyhow::Result<()> {
             max_cost_usd,
             max_steps,
             approve_tools,
+            otlp_endpoint,
         } => {
             let prov = build_provider(&provider, &model, base_url.as_deref());
             let exec = build_executor(manifest.as_ref(), strict).await?;
-            let engine = ExecutionEngine::new(store, prov, exec);
+            let engine = ExecutionEngine::new(store.clone(), prov, exec);
             let mut budget = BudgetConfig::default();
             if let Some(t) = max_tokens {
                 budget.max_tokens = Some(t);
@@ -369,6 +249,14 @@ async fn main() -> anyhow::Result<()> {
                 ..Default::default()
             };
             let outcome = engine.start_run(&cfg, &prompt).await?;
+            if let Some(ep) = otlp_endpoint.or_else(|| {
+                std::env::var("CRUCIBLE_OTLP_ENDPOINT")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            }) {
+                let exported = store.export_run(&outcome.run_id).await?;
+                push_otel_traces(&ep, &exported).await?;
+            }
             println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
         Commands::Resume {
@@ -440,9 +328,7 @@ async fn main() -> anyhow::Result<()> {
             strict,
         } => {
             let resolved_prompt = match prompt {
-                Some(p) if std::path::Path::new(&p).exists() => {
-                    Some(std::fs::read_to_string(&p)?)
-                }
+                Some(p) if std::path::Path::new(&p).exists() => Some(std::fs::read_to_string(&p)?),
                 other => other,
             };
             let prov = build_provider(&provider, &model, base_url.as_deref());
@@ -461,16 +347,26 @@ async fn main() -> anyhow::Result<()> {
             let exported = store.export_run(&run_id).await?;
             println!("{}", serde_json::to_string_pretty(&exported)?);
         }
-        Commands::Export { run_id, out, otel } => {
+        Commands::Export {
+            run_id,
+            out,
+            otel,
+            push,
+        } => {
             let exported = store.export_run(&run_id).await?;
-            let json_str = if otel {
-                serde_json::to_string_pretty(&events_to_otel_json(&exported))?
+            if let Some(ep) = push {
+                push_otel_traces(&ep, &exported).await?;
+                println!("{}", serde_json::json!({"pushed_otlp": ep, "run_id": run_id}));
             } else {
-                serde_json::to_string_pretty(&exported)?
-            };
-            match out {
-                Some(path) => std::fs::write(path, json_str)?,
-                None => println!("{json_str}"),
+                let json_str = if otel {
+                    serde_json::to_string_pretty(&events_to_otel_json(&exported))?
+                } else {
+                    serde_json::to_string_pretty(&exported)?
+                };
+                match out {
+                    Some(path) => std::fs::write(path, json_str)?,
+                    None => println!("{json_str}"),
+                }
             }
         }
         Commands::Import { file } => {
@@ -508,6 +404,7 @@ async fn main() -> anyhow::Result<()> {
             api_token,
             max_concurrent_runs,
             no_recover,
+            otlp_endpoint,
         } => {
             let prov = build_provider(&provider, &model, base_url.as_deref());
             let exec = build_executor(manifest.as_ref(), strict).await?;
@@ -524,6 +421,11 @@ async fn main() -> anyhow::Result<()> {
                 }),
                 max_concurrent_runs,
                 recover_on_startup: !no_recover,
+                otlp_endpoint: otlp_endpoint.or_else(|| {
+                    std::env::var("CRUCIBLE_OTLP_ENDPOINT")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                }),
             };
             tracing::info!(addr = %bind, auth_enabled = dcfg.api_token.is_some(), "starting crucibled HTTP daemon");
             crucible_daemon::serve_with_config(bind, engine, cfg, dcfg).await?;

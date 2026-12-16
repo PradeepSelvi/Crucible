@@ -1,0 +1,76 @@
+name: Crucible CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-matrix:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace Tests
+        run: cargo test --workspace
+      - name: Compile Benchmarks
+        run: cargo bench -p crucible-store --no-run
+
+  sdks:
+    name: Python & TypeScript SDKs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Python SDK Unit Tests
+        run: PYTHONPATH=sdk/python python -m unittest discover -s sdk/python/tests -v
+      - name: TypeScript SDK Unit Tests
+        run: node --test sdk/typescript/tests/sdk.test.ts
+
+  release-binary-size:
+    name: Release Binary < 40 MB (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Release Binaries
+        run: cargo build --release --bin crucible --bin crucibled
+      - name: Verify Binary Size < 40 MB (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          strip target/release/crucible
+          SIZE=$(wc -c < target/release/crucible)
+          echo "crucible release size: $SIZE bytes"
+          test "$SIZE" -lt 41943040
+      - name: Verify Binary Size < 40 MB (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $size = (Get-Item target\release\crucible.exe).Length
+          Write-Host "crucible.exe release size: $size bytes"
+          if ($size -ge 41943040) { exit 1 }

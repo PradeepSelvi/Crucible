@@ -26,6 +26,7 @@ pub struct DaemonConfig {
     pub api_token: Option<String>,
     pub max_concurrent_runs: usize,
     pub recover_on_startup: bool,
+    pub otlp_endpoint: Option<String>,
 }
 
 impl Default for DaemonConfig {
@@ -36,6 +37,9 @@ impl Default for DaemonConfig {
                 .filter(|s| !s.is_empty()),
             max_concurrent_runs: 32,
             recover_on_startup: true,
+            otlp_endpoint: std::env::var("CRUCIBLE_OTLP_ENDPOINT")
+                .ok()
+                .filter(|s| !s.is_empty()),
         }
     }
 }
@@ -98,6 +102,7 @@ where
     default_config: AgentConfig,
     api_token: Option<String>,
     worker_sem: Arc<Semaphore>,
+    otlp_endpoint: Option<String>,
 }
 
 impl<S, M, T> Clone for DaemonState<S, M, T>
@@ -112,6 +117,7 @@ where
             default_config: self.default_config.clone(),
             api_token: self.api_token.clone(),
             worker_sem: Arc::clone(&self.worker_sem),
+            otlp_endpoint: self.otlp_endpoint.clone(),
         }
     }
 }
@@ -145,6 +151,7 @@ where
         default_config,
         api_token: daemon_cfg.api_token,
         worker_sem: Arc::new(Semaphore::new(daemon_cfg.max_concurrent_runs.max(1))),
+        otlp_endpoint: daemon_cfg.otlp_endpoint,
     };
 
     let api_routes = Router::new()
@@ -332,12 +339,13 @@ where
         .acquire()
         .await
         .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "daemon shutting down".into()))?;
-    state
+    let out = state
         .engine
         .start_run(&cfg, &req.prompt)
         .await
-        .map(Json)
-        .map_err(map_err)
+        .map_err(map_err)?;
+    maybe_push_otel(&state.engine, state.otlp_endpoint.as_deref(), &out.run_id);
+    Ok(Json(out))
 }
 
 async fn start_run_async<S, M, T>(
@@ -358,13 +366,15 @@ where
 
     let engine = Arc::clone(&state.engine);
     let sem = Arc::clone(&state.worker_sem);
+    let otlp = state.otlp_endpoint.clone();
     let rid = run_id.clone();
     tokio::spawn(async move {
         let Ok(_permit) = sem.acquire_owned().await else {
             return;
         };
-        if let Err(err) = engine.resume_run(&rid, Some(&cfg)).await {
-            error!(run_id = %rid, error = %err, "async run failed");
+        match engine.resume_run(&rid, Some(&cfg)).await {
+            Ok(_) => maybe_push_otel(&engine, otlp.as_deref(), &rid),
+            Err(err) => error!(run_id = %rid, error = %err, "async run failed"),
         }
     });
 
@@ -408,12 +418,13 @@ where
     M: ModelProvider + 'static,
     T: ToolExecutor + 'static,
 {
-    state
+    let out = state
         .engine
         .resume_run(&run_id, Some(&state.default_config))
         .await
-        .map(Json)
-        .map_err(map_err)
+        .map_err(map_err)?;
+    maybe_push_otel(&state.engine, state.otlp_endpoint.as_deref(), &run_id);
+    Ok(Json(out))
 }
 
 async fn approve_run<S, M, T>(
@@ -438,6 +449,7 @@ where
             .resume_run(&run_id, Some(&state.default_config))
             .await
             .map_err(map_err)?;
+        maybe_push_otel(&state.engine, state.otlp_endpoint.as_deref(), &run_id);
         Ok(Json(serde_json::to_value(outcome).unwrap()))
     } else {
         Ok(Json(json!({"status": "approval_recorded", "run_id": run_id})))
@@ -496,6 +508,58 @@ where
         .await
         .map_err(map_err)?;
     Ok(Json(events_to_otel_json(&exported)))
+}
+
+/// Pushes an `ExportedRun` trace as OTLP HTTP/JSON to an OpenTelemetry collector endpoint.
+pub async fn push_otel_traces(endpoint: &str, exported: &ExportedRun) -> crucible_core::Result<()> {
+    let trimmed = endpoint.trim_end_matches('/');
+    let url = if trimmed.ends_with("/v1/traces") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/v1/traces")
+    };
+    let payload = events_to_otel_json(exported);
+    let resp = reqwest::Client::new()
+        .post(&url)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| CrucibleError::Config(format!("OTLP export request failed: {e}")))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(CrucibleError::Config(format!(
+            "OTLP collector returned HTTP {status}: {body}"
+        )));
+    }
+    Ok(())
+}
+
+fn maybe_push_otel<S, M, T>(
+    engine: &Arc<ExecutionEngine<S, M, T>>,
+    endpoint: Option<&str>,
+    run_id: &str,
+) where
+    S: EventStore + 'static,
+    M: ModelProvider + 'static,
+    T: ToolExecutor + 'static,
+{
+    let Some(ep) = endpoint.map(str::to_string) else {
+        return;
+    };
+    let eng = Arc::clone(engine);
+    let rid = run_id.to_string();
+    tokio::spawn(async move {
+        match eng.store().export_run(&rid).await {
+            Ok(exported) => {
+                if let Err(err) = push_otel_traces(&ep, &exported).await {
+                    warn!(run_id = %rid, error = %err, "live OTLP trace push failed");
+                }
+            }
+            Err(err) => warn!(run_id = %rid, error = %err, "failed to load run for OTLP export"),
+        }
+    });
 }
 
 /// Converts a Crucible WAL trace into OpenTelemetry OTLP-compatible span JSON.

@@ -40,7 +40,7 @@ impl SecretScrubber {
             }
         }
         // Scrub longest secrets first to avoid partial prefix leakage.
-        pairs.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+        pairs.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
         pairs.dedup_by(|a, b| a.1 == b.1);
         Self { secrets: pairs }
     }
@@ -58,7 +58,7 @@ impl SecretScrubber {
 
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = *chunk.get(1).unwrap_or(&0) as u32;

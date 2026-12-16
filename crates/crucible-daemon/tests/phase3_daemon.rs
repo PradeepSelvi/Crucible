@@ -190,6 +190,7 @@ async fn daemon_enforces_bearer_auth_async_runs_and_startup_recovery() {
             api_token: Some("prod-secret-token".into()),
             max_concurrent_runs: 8,
             recover_on_startup: false,
+            otlp_endpoint: None,
         },
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -230,4 +231,74 @@ async fn daemon_enforces_bearer_auth_async_runs_and_startup_recovery() {
         .await
         .unwrap();
     assert_eq!(details["run"]["status"], "completed");
+}
+
+#[tokio::test]
+async fn daemon_pushes_live_otlp_traces_to_collector() {
+    use axum::{routing::post, Json, Router};
+    use crucible_daemon::{build_router_with_config, DaemonConfig};
+    use tokio::sync::Notify;
+
+    let received = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let notify = Arc::new(Notify::new());
+
+    type OtlpCollectorState = (Arc<tokio::sync::Mutex<Vec<Value>>>, Arc<Notify>);
+
+    async fn mock_otlp(
+        axum::extract::State((buf, notify)): axum::extract::State<OtlpCollectorState>,
+        Json(body): Json<Value>,
+    ) -> axum::http::StatusCode {
+        buf.lock().await.push(body);
+        notify.notify_waiters();
+        axum::http::StatusCode::OK
+    }
+
+    let otlp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let otlp_addr = otlp_listener.local_addr().unwrap();
+    let otlp_app = Router::new()
+        .route("/v1/traces", post(mock_otlp))
+        .with_state((received.clone(), notify.clone()));
+    let _otlp_srv = tokio::spawn(async move {
+        let _ = axum::serve(otlp_listener, otlp_app).await;
+    });
+
+    let store = Arc::new(SqliteEventStore::open_in_memory().unwrap());
+    let model = Arc::new(ScriptedModelProvider::new(
+        "scripted",
+        vec![Ok(ScriptedModelProvider::text_response("gpt-4o-mini", "traced"))],
+    ));
+    let engine = Arc::new(ExecutionEngine::new(store, model, Arc::new(SimpleEchoTool)));
+    let app = build_router_with_config(
+        engine,
+        AgentConfig::default(),
+        DaemonConfig {
+            api_token: None,
+            max_concurrent_runs: 4,
+            recover_on_startup: false,
+            otlp_endpoint: Some(format!("http://{otlp_addr}")),
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/runs"))
+        .json(&json!({"prompt": "trace me"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), notify.notified())
+        .await
+        .expect("OTLP collector did not receive trace payload");
+    let payloads = received.lock().await;
+    assert_eq!(payloads.len(), 1);
+    assert!(!payloads[0]["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 }

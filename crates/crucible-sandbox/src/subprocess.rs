@@ -107,7 +107,7 @@ pub fn attach_process_guard(
                 windows_sys::Win32::Foundation::CloseHandle(job);
                 return None;
             }
-            return Some(ProcessSandboxGuard { job_handle: job });
+            Some(ProcessSandboxGuard { job_handle: job })
         }
     }
     #[cfg(not(windows))]
@@ -201,7 +201,7 @@ fn build_os_command(
     http_allow: &[String],
 ) -> Command {
     let mut profile = String::from(
-        "(version 1)\n(deny default)\n(allow process-exec)\n(allow process-fork)\n(allow sysctl-read)\n(allow file-read-metadata)\n",
+        "(version 1)\n(deny default)\n(allow process-exec)\n(allow process-fork)\n(allow sysctl-read)\n(allow file-read-metadata)\n(allow file-read* (subpath \"/usr\") (subpath \"/System\") (subpath \"/Library\") (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/opt/homebrew\") (subpath \"/private/etc/ssl\"))\n",
     );
     for r in fs_read {
         profile.push_str(&format!("(allow file-read* (subpath \"{r}\"))\n"));

@@ -1,0 +1,22 @@
+{
+  "name": "@crucible/sdk",
+  "version": "0.2.0",
+  "description": "Zero-dependency TypeScript SDK for the Crucible durable AI agent daemon (crucibled)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "node --test tests/sdk.test.ts"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

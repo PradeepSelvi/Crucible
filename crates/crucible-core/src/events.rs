@@ -154,7 +154,7 @@ fn sort_value(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            entries.sort_by_key(|(a, _)| *a);
             let mut sorted = Map::new();
             for (k, v) in entries {
                 sorted.insert(k.clone(), sort_value(v));

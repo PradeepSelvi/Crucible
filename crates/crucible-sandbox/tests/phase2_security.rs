@@ -551,3 +551,57 @@ async fn wasi_guest_uses_crucible_http_host_bridge_with_allowlist_and_secret_scr
     assert!(!out.content.contains("top_secret_bridge_777"));
     assert!(out.content.ends_with("|denied_ok"));
 }
+
+#[tokio::test]
+async fn tier2_subprocess_strips_host_secrets_and_isolates_fs() {
+    std::env::set_var("CRUCIBLE_SUBPROC_SECRET", "subproc_secret_abc");
+    let dir = tempfile::tempdir().unwrap();
+    let allowed = dir.path().join("allowed");
+    let forbidden = dir.path().join("forbidden");
+    std::fs::create_dir_all(&allowed).unwrap();
+    std::fs::create_dir_all(&forbidden).unwrap();
+    std::fs::write(forbidden.join("secret.txt"), "top-secret-file").unwrap();
+
+    let spec = ToolCapabilitySpec {
+        tier: IsolationTier::Subprocess,
+        command: Some("python".into()),
+        args: vec![
+            "-c".into(),
+            "import os; print(os.environ.get('CRUCIBLE_SUBPROC_SECRET', 'CLEAN'))".into(),
+        ],
+        fs_read: vec![allowed.to_string_lossy().to_string()],
+        timeout_ms: 5000,
+        ..Default::default()
+    };
+
+    let out = crucible_sandbox::run_sandboxed_subprocess("subproc_env_check", &spec, "")
+        .await
+        .unwrap();
+    assert!(!out.is_error, "subprocess failed: {}", out.content);
+    assert_eq!(out.content.trim(), "CLEAN");
+
+    let _ = &forbidden;
+    // On Linux (kernel >= 5.13) and macOS, Landlock / Seatbelt blocks reading outside fs_read
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let read_forbidden = ToolCapabilitySpec {
+            tier: IsolationTier::Subprocess,
+            command: Some("python".into()),
+            args: vec![
+                "-c".into(),
+                format!(
+                    "try:\n  open(r'{}').read()\n  print('LEAKED')\nexcept Exception as e:\n  print('BLOCKED')",
+                    forbidden.join("secret.txt").display()
+                ),
+            ],
+            fs_read: vec![allowed.to_string_lossy().to_string()],
+            timeout_ms: 5000,
+            ..Default::default()
+        };
+        let fs_out =
+            crucible_sandbox::run_sandboxed_subprocess("subproc_fs_check", &read_forbidden, "")
+                .await
+                .unwrap();
+        assert_eq!(fs_out.content.trim(), "BLOCKED");
+    }
+}
