@@ -15,7 +15,8 @@ use tokio::net::TcpListener;
 use tracing::warn;
 use url::Url;
 
-/// Scrubs any secret material from tool outputs before returning to the LLM context.
+/// Scrubs declared secret material (raw, base64, and URL-encoded) plus common
+/// token prefixes from tool outputs before returning to the LLM context.
 #[derive(Clone, Default)]
 pub struct SecretScrubber {
     secrets: Vec<(String, String)>,
@@ -23,12 +24,24 @@ pub struct SecretScrubber {
 
 impl SecretScrubber {
     pub fn new(secrets: HashMap<String, String>) -> Self {
-        let mut pairs: Vec<(String, String)> = secrets
-            .into_iter()
-            .filter(|(_, v)| !v.is_empty())
-            .collect();
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for (name, val) in secrets {
+            if val.is_empty() {
+                continue;
+            }
+            let b64 = base64_encode(val.as_bytes());
+            let pct = percent_encode(&val);
+            pairs.push((name.clone(), val));
+            if b64.len() >= 8 {
+                pairs.push((format!("{name}:b64"), b64));
+            }
+            if pct.len() >= 8 {
+                pairs.push((format!("{name}:url"), pct));
+            }
+        }
         // Scrub longest secrets first to avoid partial prefix leakage.
         pairs.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+        pairs.dedup_by(|a, b| a.1 == b.1);
         Self { secrets: pairs }
     }
 
@@ -39,8 +52,88 @@ impl SecretScrubber {
                 out = out.replace(secret, &format!("[REDACTED:{name}]"));
             }
         }
-        out
+        redact_common_token_patterns(&out)
     }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn redact_common_token_patterns(input: &str) -> String {
+    const PREFIXES: &[(&str, usize)] = &[
+        ("github_pat_", 20),
+        ("sk-ant-", 20),
+        ("ghp_", 20),
+        ("gho_", 20),
+        ("AKIA", 16),
+        ("xoxb-", 12),
+        ("xoxp-", 12),
+        ("sk-", 24),
+    ];
+
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &input[i..];
+        let mut matched = false;
+        for (prefix, min_tail) in PREFIXES {
+            if rest.starts_with(prefix) {
+                let tail_start = i + prefix.len();
+                let mut end = tail_start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_'))
+                {
+                    end += 1;
+                }
+                if end - tail_start >= *min_tail {
+                    out.push_str("[REDACTED:PATTERN]");
+                    i = end;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 /// Policy entry for a single tool's outbound HTTP access and allowed secrets.
@@ -249,6 +342,14 @@ mod tests {
         let scrubber = SecretScrubber::new(secrets);
         let scrubbed = scrubber.scrub("leaked token ghp_super_secret_12345 in output");
         assert_eq!(scrubbed, "leaked token [REDACTED:GITHUB_TOKEN] in output");
+
+        // Base64-encoded variant of declared secret is also scrubbed
+        let b64_leaked = scrubber.scrub("b64=Z2hwX3N1cGVyX3NlY3JldF8xMjM0NQ==");
+        assert!(b64_leaked.contains("[REDACTED:GITHUB_TOKEN:b64]"));
+
+        // Unregistered pattern token is also scrubbed
+        let pattern_leaked = scrubber.scrub("found sk-ant-api03_secret_1234567890abcdef");
+        assert_eq!(pattern_leaked, "found [REDACTED:PATTERN]");
     }
 
     #[test]

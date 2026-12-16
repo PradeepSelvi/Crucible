@@ -111,6 +111,7 @@ for line in sys.stdin:
         args: vec![py_server.to_string_lossy().to_string()],
         allowed_env: HashMap::new(),
         timeout_ms: 5000,
+        ..Default::default()
     })
     .await
     .unwrap();

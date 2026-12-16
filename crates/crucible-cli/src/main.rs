@@ -2,15 +2,16 @@ use anyhow::Context;
 use async_trait::async_trait;
 use clap::{Parser, Subcommand, ValueEnum};
 use crucible_core::{
-    AgentConfig, BudgetConfig, EventStore, ExecutionEngine, ExportedRun, HumanApprovalDecision,
-    ModelProvider, ModelRequest, ModelResponse, Result as CoreResult,
+    AgentConfig, BudgetConfig, CompositeToolExecutor, EventStore, ExecutionEngine, ExportedRun,
+    HumanApprovalDecision, ModelProvider, ModelRequest, ModelResponse, Result as CoreResult,
+    ToolExecutor,
 };
-use crucible_daemon::events_to_otel_json;
+use crucible_daemon::{events_to_otel_json, DaemonConfig};
 use crucible_llm::{
     AnthropicProvider, HybridRouter, OllamaProvider, OpenAiProvider, RoutingPolicy,
     ScriptedModelProvider,
 };
-use crucible_mcp::McpServer;
+use crucible_mcp::{McpClient, McpServer, McpServerSpec};
 use crucible_sandbox::{CapabilityManifestFile, SandboxedToolExecutor};
 use crucible_store::SqliteEventStore;
 use std::collections::{HashMap, HashSet};
@@ -172,6 +173,12 @@ enum Commands {
         manifest: Option<PathBuf>,
         #[arg(long)]
         strict: bool,
+        #[arg(long)]
+        api_token: Option<String>,
+        #[arg(long, default_value_t = 32)]
+        max_concurrent_runs: usize,
+        #[arg(long)]
+        no_recover: bool,
     },
 }
 
@@ -250,7 +257,7 @@ fn build_provider(kind: &ProviderKind, model: &str, base_url: Option<&str>) -> A
 async fn build_executor(
     manifest_path: Option<&PathBuf>,
     strict: bool,
-) -> anyhow::Result<Arc<SandboxedToolExecutor>> {
+) -> anyhow::Result<Arc<CompositeToolExecutor>> {
     let (manifest, base_dir) = match manifest_path {
         Some(p) => {
             let m = CapabilityManifestFile::from_file(p)?;
@@ -272,9 +279,34 @@ async fn build_executor(
         }
     }
 
+    let mcp_specs = manifest.mcp.clone();
     let mut exec = SandboxedToolExecutor::new(manifest, base_dir, secrets, strict)?;
     exec.start_proxy().await?;
-    Ok(Arc::new(exec))
+
+    let mut backends: Vec<Arc<dyn ToolExecutor>> = vec![Arc::new(exec)];
+    for (name, mspec) in mcp_specs {
+        let mut allowed_env = HashMap::new();
+        for secret_name in &mspec.secrets {
+            if let Ok(val) = std::env::var(secret_name) {
+                allowed_env.insert(secret_name.clone(), val);
+            }
+        }
+        let client = McpClient::connect(McpServerSpec {
+            name,
+            command: mspec.command,
+            args: mspec.args,
+            allowed_env,
+            fs_read: mspec.fs_read,
+            fs_write: mspec.fs_write,
+            http_allow: mspec.http_allow,
+            max_memory_mb: mspec.max_memory_mb,
+            timeout_ms: mspec.timeout_ms,
+        })
+        .await?;
+        backends.push(Arc::new(client));
+    }
+
+    Ok(Arc::new(CompositeToolExecutor::new(backends)))
 }
 
 fn init_tracing(json_logs: bool) {
@@ -473,6 +505,9 @@ async fn main() -> anyhow::Result<()> {
             base_url,
             manifest,
             strict,
+            api_token,
+            max_concurrent_runs,
+            no_recover,
         } => {
             let prov = build_provider(&provider, &model, base_url.as_deref());
             let exec = build_executor(manifest.as_ref(), strict).await?;
@@ -481,8 +516,17 @@ async fn main() -> anyhow::Result<()> {
                 model,
                 ..Default::default()
             };
-            tracing::info!(addr = %bind, "starting crucibled HTTP daemon");
-            crucible_daemon::serve(bind, engine, cfg).await?;
+            let dcfg = DaemonConfig {
+                api_token: api_token.or_else(|| {
+                    std::env::var("CRUCIBLE_API_TOKEN")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                }),
+                max_concurrent_runs,
+                recover_on_startup: !no_recover,
+            };
+            tracing::info!(addr = %bind, auth_enabled = dcfg.api_token.is_some(), "starting crucibled HTTP daemon");
+            crucible_daemon::serve_with_config(bind, engine, cfg, dcfg).await?;
         }
     }
 

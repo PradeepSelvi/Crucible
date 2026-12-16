@@ -62,8 +62,17 @@ impl SqliteEventStore {
                 FOREIGN KEY(run_id) REFERENCES runs(run_id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS snapshots (
+                run_id TEXT PRIMARY KEY,
+                last_event_id INTEGER NOT NULL,
+                state_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                FOREIGN KEY(run_id) REFERENCES runs(run_id) ON DELETE CASCADE
+            );
+
             CREATE INDEX IF NOT EXISTS idx_events_run_id ON events (run_id, event_id);
             CREATE INDEX IF NOT EXISTS idx_events_step ON events (run_id, step_index);
+            CREATE INDEX IF NOT EXISTS idx_runs_status ON runs (status, updated_at);
             "#,
         )
         .map_err(|e| CrucibleError::Store(format!("failed to initialize sqlite schema: {e}")))?;
@@ -239,6 +248,26 @@ impl EventStore for SqliteEventStore {
         .await
     }
 
+    async fn list_runs_by_status(&self, status: RunStatus, limit: usize) -> Result<Vec<RunRecord>> {
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT run_id, agent_name, status, created_at, updated_at, budget_json
+                     FROM runs WHERE status = ?1 ORDER BY updated_at ASC LIMIT ?2",
+                )
+                .map_err(|e| CrucibleError::Store(format!("list_runs_by_status prepare failed: {e}")))?;
+            let rows = stmt
+                .query_map(params![status.as_str(), limit as i64], map_run_row)
+                .map_err(|e| CrucibleError::Store(format!("list_runs_by_status query failed: {e}")))?;
+            let mut runs = Vec::new();
+            for row in rows {
+                runs.push(row.map_err(|e| CrucibleError::Store(e.to_string()))?);
+            }
+            Ok(runs)
+        })
+        .await
+    }
+
     async fn append_event(&self, event: NewEvent) -> Result<EventRecord> {
         self.run_blocking(move |conn| {
             let payload_json = serde_json::to_string(&event.payload)?;
@@ -285,6 +314,62 @@ impl EventStore for SqliteEventStore {
                 events.push(row.map_err(|e| CrucibleError::Store(e.to_string()))?);
             }
             Ok(events)
+        })
+        .await
+    }
+
+    async fn get_events_after(&self, run_id: &str, after_event_id: i64) -> Result<Vec<EventRecord>> {
+        let run_id = run_id.to_string();
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT event_id, run_id, step_index, event_type, idempotency_key, payload_json, timestamp_ms
+                     FROM events WHERE run_id = ?1 AND event_id > ?2 ORDER BY event_id ASC",
+                )
+                .map_err(|e| CrucibleError::Store(format!("get_events_after prepare failed: {e}")))?;
+            let rows = stmt
+                .query_map(params![run_id, after_event_id], map_event_row)
+                .map_err(|e| CrucibleError::Store(format!("get_events_after query failed: {e}")))?;
+            let mut events = Vec::new();
+            for row in rows {
+                events.push(row.map_err(|e| CrucibleError::Store(e.to_string()))?);
+            }
+            Ok(events)
+        })
+        .await
+    }
+
+    async fn save_snapshot(
+        &self,
+        run_id: &str,
+        last_event_id: i64,
+        state_json: &str,
+        updated_at_ms: i64,
+    ) -> Result<()> {
+        let run_id = run_id.to_string();
+        let state_json = state_json.to_string();
+        self.run_blocking(move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO snapshots (run_id, last_event_id, state_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![run_id, last_event_id, state_json, updated_at_ms],
+            )
+            .map_err(|e| CrucibleError::Store(format!("save_snapshot failed: {e}")))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn load_snapshot(&self, run_id: &str) -> Result<Option<(i64, String)>> {
+        let run_id = run_id.to_string();
+        self.run_blocking(move |conn| {
+            conn.query_row(
+                "SELECT last_event_id, state_json FROM snapshots WHERE run_id = ?1",
+                params![run_id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|e| CrucibleError::Store(format!("load_snapshot failed: {e}")))
         })
         .await
     }

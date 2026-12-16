@@ -747,6 +747,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "chrono",
  "crucible-core",
  "crucible-llm",
  "crucible-store",
@@ -778,6 +779,7 @@ dependencies = [
  "async-trait",
  "crucible-core",
  "crucible-llm",
+ "crucible-sandbox",
  "crucible-store",
  "serde",
  "serde_json",
@@ -797,6 +799,7 @@ dependencies = [
  "crucible-llm",
  "crucible-store",
  "globset",
+ "libc",
  "reqwest",
  "serde",
  "serde_json",
@@ -808,6 +811,7 @@ dependencies = [
  "wasmtime",
  "wasmtime-wasi",
  "wat",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

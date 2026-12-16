@@ -17,12 +17,32 @@ impl BudgetGate {
 
     /// Checks whether invoking another step / model request is permitted.
     pub fn check_before_model(&self, usage: &BudgetUsage, now_ms: i64) -> Result<(), String> {
-        self.check_common(usage, now_ms)
+        self.check_before_model_active(usage, now_ms, 0)
+    }
+
+    /// Checks model invocation while excluding time spent parked in HITL suspension.
+    pub fn check_before_model_active(
+        &self,
+        usage: &BudgetUsage,
+        now_ms: i64,
+        suspended_ms: i64,
+    ) -> Result<(), String> {
+        self.check_common(usage, now_ms, suspended_ms)
     }
 
     /// Checks whether invoking a tool call is permitted.
     pub fn check_before_tool(&self, usage: &BudgetUsage, now_ms: i64) -> Result<(), String> {
-        self.check_common(usage, now_ms)?;
+        self.check_before_tool_active(usage, now_ms, 0)
+    }
+
+    /// Checks tool invocation while excluding time spent parked in HITL suspension.
+    pub fn check_before_tool_active(
+        &self,
+        usage: &BudgetUsage,
+        now_ms: i64,
+        suspended_ms: i64,
+    ) -> Result<(), String> {
+        self.check_common(usage, now_ms, suspended_ms)?;
         if let Some(max_tools) = self.config.max_tool_calls {
             if usage.tool_calls >= max_tools {
                 return Err(format!(
@@ -36,6 +56,16 @@ impl BudgetGate {
 
     /// Checks post-response consumption after recording tokens and cost.
     pub fn check_after_model(&self, usage: &BudgetUsage, now_ms: i64) -> Result<(), String> {
+        self.check_after_model_active(usage, now_ms, 0)
+    }
+
+    /// Checks post-response consumption while excluding HITL suspension duration.
+    pub fn check_after_model_active(
+        &self,
+        usage: &BudgetUsage,
+        now_ms: i64,
+        suspended_ms: i64,
+    ) -> Result<(), String> {
         if let Some(max_tokens) = self.config.max_tokens {
             if usage.total_tokens > max_tokens {
                 return Err(format!(
@@ -52,10 +82,15 @@ impl BudgetGate {
                 ));
             }
         }
-        self.check_elapsed(now_ms)
+        self.check_elapsed(now_ms, suspended_ms)
     }
 
-    fn check_common(&self, usage: &BudgetUsage, now_ms: i64) -> Result<(), String> {
+    fn check_common(
+        &self,
+        usage: &BudgetUsage,
+        now_ms: i64,
+        suspended_ms: i64,
+    ) -> Result<(), String> {
         if let Some(max_steps) = self.config.max_steps {
             if usage.steps >= max_steps {
                 return Err(format!("step limit reached ({}/{})", usage.steps, max_steps));
@@ -77,16 +112,16 @@ impl BudgetGate {
                 ));
             }
         }
-        self.check_elapsed(now_ms)
+        self.check_elapsed(now_ms, suspended_ms)
     }
 
-    fn check_elapsed(&self, now_ms: i64) -> Result<(), String> {
+    fn check_elapsed(&self, now_ms: i64, suspended_ms: i64) -> Result<(), String> {
         if let Some(max_duration_ms) = self.config.max_duration_ms {
-            let elapsed = (now_ms - self.started_at_ms).max(0) as u64;
-            if elapsed >= max_duration_ms {
+            let active_ms = (now_ms - self.started_at_ms - suspended_ms).max(0) as u64;
+            if active_ms >= max_duration_ms {
                 return Err(format!(
-                    "wall-clock duration limit reached ({}ms/{}ms)",
-                    elapsed, max_duration_ms
+                    "active wall-clock duration limit reached ({}ms/{}ms)",
+                    active_ms, max_duration_ms
                 ));
             }
         }
@@ -141,5 +176,24 @@ mod tests {
         assert!(gate.check_before_model(&usage, 1100).is_ok());
         usage.total_tokens = 100;
         assert!(gate.check_before_model(&usage, 1100).is_err());
+    }
+
+    #[test]
+    fn budget_gate_excludes_hitl_suspended_duration() {
+        let cfg = BudgetConfig {
+            max_duration_ms: Some(5_000),
+            ..Default::default()
+        };
+        let gate = BudgetGate::new(cfg, 1_000);
+        let usage = BudgetUsage::default();
+        // 1 hour elapsed on wall clock, 59m59s spent suspended -> only 1s active -> permitted!
+        let one_hour = 3_600_000;
+        assert!(gate
+            .check_before_model_active(&usage, 1_000 + one_hour, one_hour - 1_000)
+            .is_ok());
+        // If active time >= 5_000ms -> trips!
+        assert!(gate
+            .check_before_model_active(&usage, 1_000 + one_hour, one_hour - 5_000)
+            .is_err());
     }
 }

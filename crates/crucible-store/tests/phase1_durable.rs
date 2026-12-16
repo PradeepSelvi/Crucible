@@ -277,3 +277,146 @@ async fn budget_circuit_breaker_halts_cleanly() {
     let outcome = engine.start_run(&cfg, "Spend too much").await.unwrap();
     assert_eq!(outcome.status, RunStatus::BudgetExceeded);
 }
+
+#[tokio::test]
+async fn transient_llm_errors_retry_with_backoff_and_persist_snapshot() {
+    use crucible_core::{EventStore, RetryPolicy};
+
+    let store = Arc::new(SqliteEventStore::open_in_memory().unwrap());
+    let model = Arc::new(ScriptedModelProvider::new(
+        "flaky",
+        vec![
+            Err("HTTP 429: rate limit exceeded".into()),
+            Err("HTTP 503: upstream unavailable".into()),
+            Ok(ScriptedModelProvider::text_response(
+                "gpt-4o-mini",
+                "Succeeded on third attempt.",
+            )),
+        ],
+    ));
+    let engine = ExecutionEngine::new(store.clone(), model.clone(), Arc::new(CountingToolExecutor::new()));
+
+    let cfg = AgentConfig {
+        retry_policy: RetryPolicy {
+            max_retries: 3,
+            initial_backoff_ms: 10,
+            max_backoff_ms: 25,
+        },
+        ..Default::default()
+    };
+
+    let outcome = engine.start_run(&cfg, "Retry please").await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Completed);
+    assert_eq!(outcome.final_output.as_deref(), Some("Succeeded on third attempt."));
+    assert_eq!(model.call_count(), 3);
+
+    // Snapshot checkpoint was persisted for the run
+    let snap = store.load_snapshot(&outcome.run_id).await.unwrap();
+    assert!(snap.is_some());
+}
+
+#[tokio::test]
+async fn hitl_suspended_duration_does_not_trip_active_wall_clock_budget() {
+    use crucible_core::{EventStore, HumanApprovalDecision};
+
+    let store = Arc::new(SqliteEventStore::open_in_memory().unwrap());
+    let run_id = "hitl-long-parked";
+    let ten_hours_ago = chrono::Utc::now().timestamp_millis() - 36_000_000;
+
+    store
+        .create_run(&RunRecord {
+            run_id: run_id.into(),
+            agent_name: "ops-agent".into(),
+            status: RunStatus::Suspended,
+            created_at: ten_hours_ago,
+            updated_at: ten_hours_ago,
+            budget: BudgetConfig {
+                max_duration_ms: Some(10_000), // 10s active limit
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+
+    store
+        .append_event(NewEvent {
+            run_id: run_id.into(),
+            step_index: 0,
+            event_type: EventType::RunStarted,
+            idempotency_key: compute_idempotency_key(run_id, 0, "RunStarted", "{}"),
+            payload: EventPayload::RunStarted {
+                agent_name: "ops-agent".into(),
+                system_prompt: "sys".into(),
+                user_prompt: "deploy".into(),
+                model: "gpt-4o-mini".into(),
+            },
+            timestamp_ms: ten_hours_ago,
+        })
+        .await
+        .unwrap();
+
+    let tc = ToolCall {
+        id: "call_1".into(),
+        name: "charge_card".into(),
+        arguments: json!({"amount": 10}),
+    };
+    store
+        .append_event(NewEvent {
+            run_id: run_id.into(),
+            step_index: 0,
+            event_type: EventType::ModelResponded,
+            idempotency_key: compute_idempotency_key(run_id, 0, "ModelResponded", "gpt-4o-mini"),
+            payload: EventPayload::ModelResponded {
+                response: ScriptedModelProvider::tool_response("gpt-4o-mini", vec![tc.clone()]),
+                cost_usd: 0.0002,
+            },
+            timestamp_ms: ten_hours_ago + 100,
+        })
+        .await
+        .unwrap();
+
+    let approval_id = "appr-1-call_1";
+    store
+        .append_event(NewEvent {
+            run_id: run_id.into(),
+            step_index: 1,
+            event_type: EventType::HumanApprovalRequested,
+            idempotency_key: compute_idempotency_key(
+                run_id,
+                1,
+                "HumanApprovalRequested",
+                approval_id,
+            ),
+            payload: EventPayload::HumanApprovalRequested {
+                approval_id: approval_id.into(),
+                call_id: "call_1".into(),
+                tool_name: "charge_card".into(),
+                arguments: json!({"amount": 10}),
+            },
+            timestamp_ms: ten_hours_ago + 200,
+        })
+        .await
+        .unwrap();
+
+    let model = Arc::new(ScriptedModelProvider::new(
+        "s",
+        vec![Ok(ScriptedModelProvider::text_response("gpt-4o-mini", "Resumed after 10h!"))],
+    ));
+    let engine = ExecutionEngine::new(store, model, Arc::new(CountingToolExecutor::new()));
+
+    engine
+        .submit_approval(
+            run_id,
+            approval_id,
+            HumanApprovalDecision::Approved {
+                reviewer: Some("oncall".into()),
+                note: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let out = engine.resume_run(run_id, None).await.unwrap();
+    assert_eq!(out.status, RunStatus::Completed);
+    assert_eq!(out.final_output.as_deref(), Some("Resumed after 10h!"));
+}

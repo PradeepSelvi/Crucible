@@ -21,6 +21,12 @@ url.workspace = true
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 crucible-llm = { path = "../crucible-llm" }
 crucible-store = { path = "../crucible-store" }

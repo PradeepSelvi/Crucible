@@ -124,3 +124,110 @@ async fn daemon_api_runs_approves_replays_and_exports_otel() {
         .unwrap();
     assert!(!spans.is_empty());
 }
+
+#[tokio::test]
+async fn daemon_enforces_bearer_auth_async_runs_and_startup_recovery() {
+    use crucible_core::{compute_idempotency_key, BudgetConfig, EventPayload, EventStore, EventType, NewEvent, RunRecord, RunStatus};
+    use crucible_daemon::{build_router_with_config, recover_interrupted_runs, DaemonConfig};
+
+    let store = Arc::new(SqliteEventStore::open_in_memory().unwrap());
+
+    // Seed an interrupted Running run to test startup crash recovery
+    let now = chrono::Utc::now().timestamp_millis();
+    store
+        .create_run(&RunRecord {
+            run_id: "interrupted-1".into(),
+            agent_name: "ops".into(),
+            status: RunStatus::Running,
+            created_at: now,
+            updated_at: now,
+            budget: BudgetConfig::default(),
+        })
+        .await
+        .unwrap();
+    store
+        .append_event(NewEvent {
+            run_id: "interrupted-1".into(),
+            step_index: 0,
+            event_type: EventType::RunStarted,
+            idempotency_key: compute_idempotency_key("interrupted-1", 0, "RunStarted", "{}"),
+            payload: EventPayload::RunStarted {
+                agent_name: "ops".into(),
+                system_prompt: "sys".into(),
+                user_prompt: "recover me".into(),
+                model: "gpt-4o-mini".into(),
+            },
+            timestamp_ms: now,
+        })
+        .await
+        .unwrap();
+
+    let model = Arc::new(ScriptedModelProvider::new(
+        "scripted",
+        vec![
+            Ok(ScriptedModelProvider::text_response("gpt-4o-mini", "Recovered!")),
+            Ok(ScriptedModelProvider::text_response("gpt-4o-mini", "Async done!")),
+        ],
+    ));
+    let engine = Arc::new(ExecutionEngine::new(
+        store.clone(),
+        model,
+        Arc::new(SimpleEchoTool),
+    ));
+
+    let recovered = recover_interrupted_runs(engine.clone(), AgentConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(recovered, vec!["interrupted-1".to_string()]);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let rec_run = store.get_run("interrupted-1").await.unwrap().unwrap();
+    assert_eq!(rec_run.status, RunStatus::Completed);
+
+    let app = build_router_with_config(
+        engine,
+        AgentConfig::default(),
+        DaemonConfig {
+            api_token: Some("prod-secret-token".into()),
+            max_concurrent_runs: 8,
+            recover_on_startup: false,
+        },
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // /health stays open; /v1/runs requires Bearer token
+    let h = client.get(format!("{base}/health")).send().await.unwrap();
+    assert_eq!(h.status(), 200);
+    let unauth = client.get(format!("{base}/v1/runs")).send().await.unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // Async enqueue returns 202 Accepted immediately
+    let async_resp = client
+        .post(format!("{base}/v1/runs/async"))
+        .bearer_auth("prod-secret-token")
+        .json(&json!({"prompt": "Run async"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(async_resp.status(), 202);
+    let body: Value = async_resp.json().await.unwrap();
+    let async_id = body["run_id"].as_str().unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let details: Value = client
+        .get(format!("{base}/v1/runs/{async_id}"))
+        .bearer_auth("prod-secret-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(details["run"]["status"], "completed");
+}

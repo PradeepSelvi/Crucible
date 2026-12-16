@@ -136,12 +136,13 @@ impl ToolExecutor for SandboxedToolExecutor {
                 let module = self.wasi.load_module(&module_path)?;
                 let input_json = serde_json::to_string(&request.arguments)?;
                 self.wasi
-                    .execute_module(
+                    .execute_module_with_proxy(
                         &request.tool_name,
                         &module,
                         spec,
                         &input_json,
                         self.proxy_url.as_deref(),
+                        Some(self.proxy.clone()),
                     )
                     .await?
             }

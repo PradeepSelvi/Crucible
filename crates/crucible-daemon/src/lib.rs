@@ -1,13 +1,15 @@
 use axum::{
-    extract::{Path, State},
-    http::StatusCode,
+    extract::{Path, Request, State},
+    http::{header, StatusCode},
+    middleware::{self, Next},
+    response::Response,
     routing::{get, post},
     Json, Router,
 };
 use crucible_core::{
     AgentConfig, BudgetConfig, CrucibleError, EventRecord, EventStore, ExecutionEngine,
     ExportedRun, HumanApprovalDecision, ModelProvider, ReplayOutcome, RunOutcome, RunRecord,
-    ToolExecutor,
+    RunStatus, ToolExecutor,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -15,8 +17,30 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tracing::{error, info, warn};
 
-/// Request body for `POST /v1/runs`.
+/// Production configuration for `crucibled`.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub api_token: Option<String>,
+    pub max_concurrent_runs: usize,
+    pub recover_on_startup: bool,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            api_token: std::env::var("CRUCIBLE_API_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            max_concurrent_runs: 32,
+            recover_on_startup: true,
+        }
+    }
+}
+
+/// Request body for `POST /v1/runs` and `POST /v1/runs/async`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StartRunRequest {
     pub prompt: String,
@@ -72,6 +96,8 @@ where
 {
     engine: Arc<ExecutionEngine<S, M, T>>,
     default_config: AgentConfig,
+    api_token: Option<String>,
+    worker_sem: Arc<Semaphore>,
 }
 
 impl<S, M, T> Clone for DaemonState<S, M, T>
@@ -84,11 +110,13 @@ where
         Self {
             engine: Arc::clone(&self.engine),
             default_config: self.default_config.clone(),
+            api_token: self.api_token.clone(),
+            worker_sem: Arc::clone(&self.worker_sem),
         }
     }
 }
 
-/// Builds the `axum::Router` for `crucibled`.
+/// Builds the `axum::Router` for `crucibled` using default `DaemonConfig`.
 pub fn build_router<S, M, T>(
     engine: Arc<ExecutionEngine<S, M, T>>,
     default_config: AgentConfig,
@@ -98,24 +126,117 @@ where
     M: ModelProvider + 'static,
     T: ToolExecutor + 'static,
 {
+    build_router_with_config(engine, default_config, DaemonConfig::default())
+}
+
+/// Builds the `axum::Router` for `crucibled` with explicit auth & concurrency config.
+pub fn build_router_with_config<S, M, T>(
+    engine: Arc<ExecutionEngine<S, M, T>>,
+    default_config: AgentConfig,
+    daemon_cfg: DaemonConfig,
+) -> Router
+where
+    S: EventStore + 'static,
+    M: ModelProvider + 'static,
+    T: ToolExecutor + 'static,
+{
     let state = DaemonState {
         engine,
         default_config,
+        api_token: daemon_cfg.api_token,
+        worker_sem: Arc::new(Semaphore::new(daemon_cfg.max_concurrent_runs.max(1))),
     };
 
-    Router::new()
-        .route("/health", get(health))
+    let api_routes = Router::new()
         .route("/v1/runs", get(list_runs::<S, M, T>).post(start_run::<S, M, T>))
+        .route("/v1/runs/async", post(start_run_async::<S, M, T>))
         .route("/v1/runs/{run_id}", get(get_run::<S, M, T>))
         .route("/v1/runs/{run_id}/resume", post(resume_run::<S, M, T>))
         .route("/v1/runs/{run_id}/approve", post(approve_run::<S, M, T>))
         .route("/v1/runs/{run_id}/replay", post(replay_run::<S, M, T>))
         .route("/v1/runs/{run_id}/export", get(export_run::<S, M, T>))
         .route("/v1/runs/{run_id}/otel", get(export_otel::<S, M, T>))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware::<S, M, T>,
+        ));
+
+    Router::new()
+        .route("/health", get(health))
+        .merge(api_routes)
         .with_state(state)
 }
 
-/// Binds and serves `crucibled` on `addr`.
+async fn auth_middleware<S, M, T>(
+    State(state): State<DaemonState<S, M, T>>,
+    req: Request,
+    next: Next,
+) -> Result<Response, (StatusCode, String)>
+where
+    S: EventStore + 'static,
+    M: ModelProvider + 'static,
+    T: ToolExecutor + 'static,
+{
+    let Some(expected) = &state.api_token else {
+        return Ok(next.run(req).await);
+    };
+
+    let provided = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "));
+
+    match provided {
+        Some(tok) if constant_time_eq(tok.as_bytes(), expected.as_bytes()) => {
+            Ok(next.run(req).await)
+        }
+        _ => Err((StatusCode::UNAUTHORIZED, "unauthorized".to_string())),
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Resumes any `Running` runs found in SQLite WAL after a daemon crash/restart.
+pub async fn recover_interrupted_runs<S, M, T>(
+    engine: Arc<ExecutionEngine<S, M, T>>,
+    default_config: AgentConfig,
+) -> crucible_core::Result<Vec<String>>
+where
+    S: EventStore + 'static,
+    M: ModelProvider + 'static,
+    T: ToolExecutor + 'static,
+{
+    let interrupted = engine
+        .store()
+        .list_runs_by_status(RunStatus::Running, 100)
+        .await?;
+    let mut recovered = Vec::new();
+    for run in interrupted {
+        let rid = run.run_id.clone();
+        recovered.push(rid.clone());
+        let eng = Arc::clone(&engine);
+        let cfg = default_config.clone();
+        tokio::spawn(async move {
+            info!(run_id = %rid, "auto-recovering interrupted run on daemon startup");
+            if let Err(err) = eng.resume_run(&rid, Some(&cfg)).await {
+                warn!(run_id = %rid, error = %err, "startup recovery failed for run");
+            }
+        });
+    }
+    Ok(recovered)
+}
+
+/// Binds and serves `crucibled` on `addr` using default `DaemonConfig`.
 pub async fn serve<S, M, T>(
     addr: SocketAddr,
     engine: Arc<ExecutionEngine<S, M, T>>,
@@ -126,13 +247,31 @@ where
     M: ModelProvider + 'static,
     T: ToolExecutor + 'static,
 {
+    serve_with_config(addr, engine, default_config, DaemonConfig::default()).await
+}
+
+/// Binds and serves `crucibled` on `addr` with explicit auth, concurrency, and startup recovery.
+pub async fn serve_with_config<S, M, T>(
+    addr: SocketAddr,
+    engine: Arc<ExecutionEngine<S, M, T>>,
+    default_config: AgentConfig,
+    daemon_cfg: DaemonConfig,
+) -> crucible_core::Result<SocketAddr>
+where
+    S: EventStore + 'static,
+    M: ModelProvider + 'static,
+    T: ToolExecutor + 'static,
+{
+    if daemon_cfg.recover_on_startup {
+        let _ = recover_interrupted_runs(Arc::clone(&engine), default_config.clone()).await?;
+    }
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| CrucibleError::Config(format!("failed to bind {addr}: {e}")))?;
     let local_addr = listener
         .local_addr()
         .map_err(|e| CrucibleError::Config(format!("failed to read local addr: {e}")))?;
-    let router = build_router(engine, default_config);
+    let router = build_router_with_config(engine, default_config, daemon_cfg);
     axum::serve(listener, router)
         .await
         .map_err(|e| CrucibleError::Config(format!("daemon server error: {e}")))?;
@@ -160,6 +299,24 @@ where
         .map_err(map_err)
 }
 
+fn build_run_config(base: &AgentConfig, req: &StartRunRequest) -> AgentConfig {
+    let mut cfg = base.clone();
+    cfg.agent_name = req.agent_name.clone();
+    if let Some(sp) = &req.system_prompt {
+        cfg.system_prompt = sp.clone();
+    }
+    if let Some(m) = &req.model {
+        cfg.model = m.clone();
+    }
+    if let Some(b) = &req.budget {
+        cfg.budget = b.clone();
+    }
+    if !req.tools_requiring_approval.is_empty() {
+        cfg.tools_requiring_approval = req.tools_requiring_approval.clone();
+    }
+    cfg
+}
+
 async fn start_run<S, M, T>(
     State(state): State<DaemonState<S, M, T>>,
     Json(req): Json<StartRunRequest>,
@@ -169,27 +326,52 @@ where
     M: ModelProvider + 'static,
     T: ToolExecutor + 'static,
 {
-    let mut cfg = state.default_config.clone();
-    cfg.agent_name = req.agent_name;
-    if let Some(sp) = req.system_prompt {
-        cfg.system_prompt = sp;
-    }
-    if let Some(m) = req.model {
-        cfg.model = m;
-    }
-    if let Some(b) = req.budget {
-        cfg.budget = b;
-    }
-    if !req.tools_requiring_approval.is_empty() {
-        cfg.tools_requiring_approval = req.tools_requiring_approval;
-    }
-
+    let cfg = build_run_config(&state.default_config, &req);
+    let _permit = state
+        .worker_sem
+        .acquire()
+        .await
+        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "daemon shutting down".into()))?;
     state
         .engine
         .start_run(&cfg, &req.prompt)
         .await
         .map(Json)
         .map_err(map_err)
+}
+
+async fn start_run_async<S, M, T>(
+    State(state): State<DaemonState<S, M, T>>,
+    Json(req): Json<StartRunRequest>,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, String)>
+where
+    S: EventStore + 'static,
+    M: ModelProvider + 'static,
+    T: ToolExecutor + 'static,
+{
+    let cfg = build_run_config(&state.default_config, &req);
+    let run_id = state
+        .engine
+        .enqueue_run(&cfg, &req.prompt)
+        .await
+        .map_err(map_err)?;
+
+    let engine = Arc::clone(&state.engine);
+    let sem = Arc::clone(&state.worker_sem);
+    let rid = run_id.clone();
+    tokio::spawn(async move {
+        let Ok(_permit) = sem.acquire_owned().await else {
+            return;
+        };
+        if let Err(err) = engine.resume_run(&rid, Some(&cfg)).await {
+            error!(run_id = %rid, error = %err, "async run failed");
+        }
+    });
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({"run_id": run_id, "status": "running"})),
+    ))
 }
 
 async fn get_run<S, M, T>(

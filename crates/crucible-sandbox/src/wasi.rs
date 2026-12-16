@@ -1,17 +1,21 @@
 use crate::manifest::ToolCapabilitySpec;
+use crate::proxy::{HostSecretProxy, ProxyHttpRequest};
 use crucible_core::{CrucibleError, Result, ToolOutput};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use wasmtime::{Config, Engine, Module, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Caller, Config, Engine, Module, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::pipe::{MemoryInputPipe, MemoryOutputPipe};
-use wasmtime_wasi::{DirPerms, FilePerms, WasiCtx, WasiCtxBuilder, WasiView};
 use wasmtime_wasi::preview1::{self, WasiP1Ctx};
+use wasmtime_wasi::{DirPerms, FilePerms, WasiCtx, WasiCtxBuilder, WasiView};
 
 struct SandboxState {
     wasi: WasiP1Ctx,
     limits: StoreLimits,
+    tool_name: String,
+    proxy: Option<HostSecretProxy>,
+    rt_handle: tokio::runtime::Handle,
 }
 
 impl WasiView for SandboxState {
@@ -24,7 +28,8 @@ impl WasiView for SandboxState {
 }
 
 /// Tier 1 Strict WASI runtime powered by `wasmtime` with fuel metering,
-/// memory caps, epoch interruption timeouts, and capability-scoped filesystem mounts.
+/// memory caps, epoch interruption timeouts, capability-scoped filesystem mounts,
+/// and a `crucible::http_request` host bridge backed by `HostSecretProxy`.
 pub struct WasiSandbox {
     engine: Engine,
     module_cache: Mutex<HashMap<PathBuf, Module>>,
@@ -95,6 +100,21 @@ impl WasiSandbox {
         input_json: &str,
         proxy_url: Option<&str>,
     ) -> Result<ToolOutput> {
+        self.execute_module_with_proxy(tool_name, module, spec, input_json, proxy_url, None)
+            .await
+    }
+
+    /// Executes a pre-compiled WASI module with an attached `HostSecretProxy` for
+    /// in-sandbox `crucible::http_request` calls.
+    pub async fn execute_module_with_proxy(
+        &self,
+        tool_name: &str,
+        module: &Module,
+        spec: &ToolCapabilitySpec,
+        input_json: &str,
+        proxy_url: Option<&str>,
+        proxy: Option<HostSecretProxy>,
+    ) -> Result<ToolOutput> {
         let start = Instant::now();
         let engine = self.engine.clone();
         let module = module.clone();
@@ -102,6 +122,7 @@ impl WasiSandbox {
         let input_bytes = input_json.as_bytes().to_vec();
         let tool_name_owned = tool_name.to_string();
         let proxy_url_owned = proxy_url.map(|s| s.to_string());
+        let rt_handle = tokio::runtime::Handle::current();
 
         tokio::task::spawn_blocking(move || {
             let stdin = MemoryInputPipe::new(input_bytes);
@@ -155,7 +176,16 @@ impl WasiSandbox {
             let max_bytes = spec.max_memory_mb.saturating_mul(1024 * 1024);
             let limits = StoreLimitsBuilder::new().memory_size(max_bytes).build();
             let wasi = wasi_builder.build_p1();
-            let mut store = Store::new(&engine, SandboxState { wasi, limits });
+            let mut store = Store::new(
+                &engine,
+                SandboxState {
+                    wasi,
+                    limits,
+                    tool_name: tool_name_owned.clone(),
+                    proxy,
+                    rt_handle,
+                },
+            );
             store.limiter(|s| &mut s.limits);
             store
                 .set_fuel(spec.max_fuel)
@@ -175,6 +205,7 @@ impl WasiSandbox {
                     message: format!("failed to link WASI p1: {e}"),
                 }
             })?;
+            link_crucible_http(&mut linker)?;
 
             let instance = linker.instantiate(&mut store, &module).map_err(|e| {
                 CrucibleError::ToolExecution {
@@ -237,6 +268,92 @@ impl WasiSandbox {
             message: format!("sandbox worker panicked: {e}"),
         })?
     }
+}
+
+/// Links `crucible::http_request(method_ptr, method_len, url_ptr, url_len, body_ptr, body_len, resp_ptr, resp_cap) -> i32`
+/// so WASI modules can issue HTTP requests strictly through `HostSecretProxy`.
+/// Return codes:
+/// * `>= 0`: number of bytes of JSON `{"status":u16,"body":string}` written to `resp_ptr`
+/// * `-1`: denied by capability manifest (`http_allow` / missing proxy)
+/// * `-2`: upstream HTTP or guest memory error
+/// * `-3`: response exceeded `resp_cap`
+fn link_crucible_http(linker: &mut wasmtime::Linker<SandboxState>) -> Result<()> {
+    linker
+        .func_wrap(
+            "crucible",
+            "http_request",
+            |mut caller: Caller<'_, SandboxState>,
+             method_ptr: i32,
+             method_len: i32,
+             url_ptr: i32,
+             url_len: i32,
+             body_ptr: i32,
+             body_len: i32,
+             resp_ptr: i32,
+             resp_cap: i32|
+             -> i32 {
+                let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory") else {
+                    return -2;
+                };
+
+                let read_str = |ptr: i32, len: i32| -> Option<String> {
+                    if ptr < 0 || len < 0 {
+                        return None;
+                    }
+                    let mut buf = vec![0u8; len as usize];
+                    mem.read(&caller, ptr as usize, &mut buf).ok()?;
+                    String::from_utf8(buf).ok()
+                };
+
+                let Some(method) = read_str(method_ptr, method_len) else {
+                    return -2;
+                };
+                let Some(url) = read_str(url_ptr, url_len) else {
+                    return -2;
+                };
+                let body = if body_len > 0 {
+                    read_str(body_ptr, body_len)
+                } else {
+                    None
+                };
+
+                let (proxy, tool_name, rt) = {
+                    let st = caller.data();
+                    (st.proxy.clone(), st.tool_name.clone(), st.rt_handle.clone())
+                };
+
+                let Some(proxy) = proxy else {
+                    return -1;
+                };
+
+                let result = rt.block_on(proxy.forward(ProxyHttpRequest {
+                    tool_name,
+                    method,
+                    url,
+                    headers: HashMap::new(),
+                    body,
+                }));
+
+                match result {
+                    Ok(resp) => {
+                        let Ok(encoded) = serde_json::to_vec(&resp) else {
+                            return -2;
+                        };
+                        if resp_cap < 0 || encoded.len() > resp_cap as usize {
+                            return -3;
+                        }
+                        if mem.write(&mut caller, resp_ptr as usize, &encoded).is_err() {
+                            return -2;
+                        }
+                        encoded.len() as i32
+                    }
+                    Err(CrucibleError::CapabilityDenied { .. }) => -1,
+                    Err(_) => -2,
+                }
+            },
+        )
+        .map_err(|e| CrucibleError::Config(format!("failed to link crucible::http_request: {e}")))?;
+    Ok(())
 }
 
 /// Helper to create a shared `Arc<WasiSandbox>`.

@@ -80,16 +80,26 @@ class ReplayOutcome:
 class CrucibleClient:
     """Zero-dependency HTTP client for the Crucible execution daemon (`crucibled`)."""
 
-    def __init__(self, base_url: str = "http://127.0.0.1:7420", timeout_s: float = 30.0) -> None:
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:7420",
+        timeout_s: float = 30.0,
+        api_token: Optional[str] = None,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout_s = timeout_s
+        self.api_token = api_token
 
     def _request(
         self, method: str, path: str, payload: Optional[Dict[str, Any]] = None
     ) -> Any:
         url = f"{self.base_url}{path}"
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        headers = {"Content-Type": "application/json"} if data is not None else {}
+        headers: Dict[str, str] = {}
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        if self.api_token:
+            headers["Authorization"] = f"Bearer {self.api_token}"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
@@ -129,6 +139,30 @@ class CrucibleClient:
         if budget is not None:
             payload["budget"] = asdict(budget)
         return RunOutcome.from_dict(self._request("POST", "/v1/runs", payload))
+
+    def start_run_async(
+        self,
+        prompt: str,
+        *,
+        agent_name: str = "crucible-py-agent",
+        system_prompt: Optional[str] = None,
+        model: Optional[str] = None,
+        budget: Optional[BudgetConfig] = None,
+        tools_requiring_approval: Optional[List[str]] = None,
+    ) -> str:
+        payload: Dict[str, Any] = {
+            "prompt": prompt,
+            "agent_name": agent_name,
+            "tools_requiring_approval": tools_requiring_approval or [],
+        }
+        if system_prompt is not None:
+            payload["system_prompt"] = system_prompt
+        if model is not None:
+            payload["model"] = model
+        if budget is not None:
+            payload["budget"] = asdict(budget)
+        resp = self._request("POST", "/v1/runs/async", payload)
+        return resp["run_id"]
 
     def get_run(self, run_id: str) -> Dict[str, Any]:
         return self._request("GET", f"/v1/runs/{run_id}")

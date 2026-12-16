@@ -17,6 +17,24 @@ use std::sync::Arc;
 use tracing::{info, instrument, warn};
 use uuid::Uuid;
 
+/// Exponential backoff retry policy for transient `ModelProvider` failures (429 / 5xx / network).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetryPolicy {
+    pub max_retries: u32,
+    pub initial_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 3,
+            initial_backoff_ms: 250,
+            max_backoff_ms: 4_000,
+        }
+    }
+}
+
 /// Configuration for running an agent through `ExecutionEngine`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentConfig {
@@ -32,6 +50,8 @@ pub struct AgentConfig {
     pub max_tokens: Option<u32>,
     #[serde(default)]
     pub step_tag: StepTag,
+    #[serde(default)]
+    pub retry_policy: RetryPolicy,
 }
 
 impl Default for AgentConfig {
@@ -45,6 +65,7 @@ impl Default for AgentConfig {
             temperature: Some(0.0),
             max_tokens: Some(1024),
             step_tag: StepTag::General,
+            retry_policy: RetryPolicy::default(),
         }
     }
 }
@@ -76,8 +97,8 @@ pub struct ReplayOutcome {
     pub elapsed_ms: u128,
 }
 
-/// Hydrated state reconstructed strictly from the persisted event log.
-#[derive(Debug, Clone)]
+/// Hydrated state reconstructed strictly from the persisted event log (or snapshot + tail).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct HydratedState {
     agent_name: String,
     system_prompt: String,
@@ -88,10 +109,16 @@ struct HydratedState {
     model_responses_by_key: HashMap<String, (ModelResponse, f64)>,
     tool_outputs_by_key: HashMap<String, (String, bool, u64)>,
     approvals_by_id: HashMap<String, HumanApprovalDecision>,
+    active_tool_calls: Vec<(u64, ToolCall)>,
+    completed_call_ids: HashSet<String>,
     pending_tool_calls: Vec<(u64, ToolCall)>,
     pending_approval: Option<(u64, String, ToolCall)>,
     terminal_status: Option<RunStatus>,
     final_output: Option<String>,
+    suspended_ms: i64,
+    last_suspension_started_ms: Option<i64>,
+    last_event_id: i64,
+    event_count: usize,
 }
 
 /// Durable execution kernel driving agent state transitions against an `EventStore`.
@@ -124,9 +151,9 @@ where
         &self.store
     }
 
-    /// Starts a brand-new durable agent run and drives it until completion, suspension, or failure.
-    #[instrument(skip(self, config, user_prompt), fields(agent = %config.agent_name))]
-    pub async fn start_run(&self, config: &AgentConfig, user_prompt: &str) -> Result<RunOutcome> {
+    /// Persists the initial `RunRecord` and `RunStarted` event without driving execution yet.
+    /// Useful for async background workers that immediately return `run_id` to callers.
+    pub async fn enqueue_run(&self, config: &AgentConfig, user_prompt: &str) -> Result<String> {
         let run_id = Uuid::new_v4().to_string();
         let now = Utc::now().timestamp_millis();
 
@@ -158,7 +185,14 @@ where
             })
             .await?;
 
-        info!(run_id = %run_id, "started durable run");
+        info!(run_id = %run_id, "enqueued durable run");
+        Ok(run_id)
+    }
+
+    /// Starts a brand-new durable agent run and drives it until completion, suspension, or failure.
+    #[instrument(skip(self, config, user_prompt), fields(agent = %config.agent_name))]
+    pub async fn start_run(&self, config: &AgentConfig, user_prompt: &str) -> Result<RunOutcome> {
+        let run_id = self.enqueue_run(config, user_prompt).await?;
         self.drive_run(&run_id, config).await
     }
 
@@ -399,9 +433,8 @@ where
         let gate = BudgetGate::new(config.budget.clone(), run.created_at);
 
         loop {
-            let events = self.store.get_events(run_id).await?;
-            let replayed_count = events.len();
-            let mut state = Self::hydrate_events(&events)?;
+            let mut state = self.load_or_hydrate_state(run_id).await?;
+            let replayed_count = state.event_count;
 
             if let Some(status) = state.terminal_status {
                 return Ok(RunOutcome {
@@ -526,9 +559,11 @@ where
                     }
                 }
 
-                if let Err(reason) =
-                    gate.check_before_tool(&state.usage, Utc::now().timestamp_millis())
-                {
+                if let Err(reason) = gate.check_before_tool_active(
+                    &state.usage,
+                    Utc::now().timestamp_millis(),
+                    state.suspended_ms,
+                ) {
                     return self
                         .trip_budget_exceeded(run_id, step_idx, &reason, state.usage, replayed_count)
                         .await;
@@ -582,7 +617,9 @@ where
             // 3. Invoke next model turn.
             let step_idx = state.next_step_index;
             let now = Utc::now().timestamp_millis();
-            if let Err(reason) = gate.check_before_model(&state.usage, now) {
+            if let Err(reason) =
+                gate.check_before_model_active(&state.usage, now, state.suspended_ms)
+            {
                 return self
                     .trip_budget_exceeded(run_id, step_idx, &reason, state.usage, replayed_count)
                     .await;
@@ -625,7 +662,10 @@ where
             {
                 cached
             } else {
-                match self.model.complete(&model_req).await {
+                match self
+                    .complete_with_retry(&model_req, &config.retry_policy)
+                    .await
+                {
                     Ok(resp) => {
                         let cost = resp.cost_usd.unwrap_or_else(|| {
                             estimate_cost_usd(
@@ -680,7 +720,11 @@ where
             state.usage.cost_usd += cost_usd;
             state.usage.steps += 1;
 
-            if let Err(reason) = gate.check_after_model(&state.usage, Utc::now().timestamp_millis()) {
+            if let Err(reason) = gate.check_after_model_active(
+                &state.usage,
+                Utc::now().timestamp_millis(),
+                state.suspended_ms,
+            ) {
                 return self
                     .trip_budget_exceeded(run_id, step_idx + 1, &reason, state.usage, replayed_count)
                     .await;
@@ -871,140 +915,197 @@ where
         })
     }
 
-    fn hydrate_events(events: &[EventRecord]) -> Result<HydratedState> {
-        let mut agent_name = String::new();
-        let mut system_prompt = String::new();
-        let mut model = String::new();
-        let mut messages = Vec::new();
-        let mut usage = BudgetUsage::default();
-        let mut max_step: u64 = 0;
+    async fn complete_with_retry(
+        &self,
+        request: &ModelRequest,
+        policy: &RetryPolicy,
+    ) -> Result<ModelResponse> {
+        let mut attempt = 0u32;
+        let mut backoff_ms = policy.initial_backoff_ms.max(10);
+        loop {
+            match self.model.complete(request).await {
+                Ok(resp) => return Ok(resp),
+                Err(err) => {
+                    let msg = err.to_string().to_ascii_lowercase();
+                    let is_transient = msg.contains("http 429")
+                        || msg.contains("http 500")
+                        || msg.contains("http 502")
+                        || msg.contains("http 503")
+                        || msg.contains("http 504")
+                        || msg.contains("timeout")
+                        || msg.contains("request failed")
+                        || msg.contains("connection");
 
-        let mut model_responses_by_key = HashMap::new();
-        let mut tool_outputs_by_key = HashMap::new();
-        let mut approvals_by_id = HashMap::new();
-
-        let mut active_tool_calls: Vec<(u64, ToolCall)> = Vec::new();
-        let mut completed_call_ids: HashSet<String> = HashSet::new();
-        let mut pending_approval_req: Option<(u64, String, ToolCall)> = None;
-        let mut terminal_status = None;
-        let mut final_output = None;
-
-        for ev in events {
-            match &ev.payload {
-                EventPayload::RunStarted {
-                    agent_name: a,
-                    system_prompt: sp,
-                    user_prompt: up,
-                    model: m,
-                } => {
-                    agent_name = a.clone();
-                    system_prompt = sp.clone();
-                    model = m.clone();
-                    if !sp.is_empty() {
-                        messages.push(Message::system(sp.clone()));
+                    if !is_transient || attempt >= policy.max_retries {
+                        return Err(err);
                     }
-                    messages.push(Message::user(up.clone()));
-                }
-                EventPayload::ModelRequested { .. } => {}
-                EventPayload::ModelResponded { response, cost_usd } => {
-                    model_responses_by_key
-                        .insert(ev.idempotency_key.clone(), (response.clone(), *cost_usd));
-                    usage.prompt_tokens += response.usage.prompt_tokens;
-                    usage.completion_tokens += response.usage.completion_tokens;
-                    usage.total_tokens += response.usage.total_tokens;
-                    usage.cost_usd += *cost_usd;
-                    usage.steps += 1;
-
-                    messages.push(Message::assistant(
-                        response.content.clone(),
-                        response.tool_calls.clone(),
-                    ));
-                    let tool_step = ev.step_index + 1;
-                    max_step = max_step.max(tool_step);
-                    for tc in &response.tool_calls {
-                        active_tool_calls.push((tool_step, tc.clone()));
-                    }
-                }
-                EventPayload::ToolRequested { .. } => {}
-                EventPayload::ToolCompleted {
-                    call_id,
-                    tool_name,
-                    output,
-                    is_error,
-                    duration_ms,
-                } => {
-                    tool_outputs_by_key.insert(
-                        ev.idempotency_key.clone(),
-                        (output.clone(), *is_error, *duration_ms),
+                    attempt += 1;
+                    warn!(
+                        attempt,
+                        backoff_ms,
+                        error = %err,
+                        "transient model provider error; backing off before retry"
                     );
-                    completed_call_ids.insert(call_id.clone());
-                    usage.tool_calls += 1;
-                    max_step = max_step.max(ev.step_index + 1);
-                    messages.push(Message::tool_result(call_id, tool_name, output));
-                    if let Some((_, aid, tc)) = &pending_approval_req {
-                        if &tc.id == call_id {
-                            let _ = aid;
-                            pending_approval_req = None;
-                        }
-                    }
-                }
-                EventPayload::HumanApprovalRequested {
-                    approval_id,
-                    call_id,
-                    tool_name,
-                    arguments,
-                } => {
-                    pending_approval_req = Some((
-                        ev.step_index,
-                        approval_id.clone(),
-                        ToolCall {
-                            id: call_id.clone(),
-                            name: tool_name.clone(),
-                            arguments: arguments.clone(),
-                        },
-                    ));
-                }
-                EventPayload::HumanApprovalReceived {
-                    approval_id,
-                    decision,
-                } => {
-                    approvals_by_id.insert(approval_id.clone(), decision.clone());
-                }
-                EventPayload::BudgetExceeded { .. } => {
-                    terminal_status = Some(RunStatus::BudgetExceeded);
-                }
-                EventPayload::RunCompleted { final_output: out } => {
-                    terminal_status = Some(RunStatus::Completed);
-                    final_output = Some(out.clone());
-                }
-                EventPayload::RunFailed { .. } => {
-                    terminal_status = Some(RunStatus::Failed);
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    backoff_ms = (backoff_ms * 2).min(policy.max_backoff_ms.max(backoff_ms));
                 }
             }
         }
+    }
 
-        let pending_tool_calls: Vec<(u64, ToolCall)> = active_tool_calls
-            .into_iter()
-            .filter(|(_, tc)| !completed_call_ids.contains(&tc.id))
+    async fn load_or_hydrate_state(&self, run_id: &str) -> Result<HydratedState> {
+        if let Some((snap_event_id, snap_json)) = self.store.load_snapshot(run_id).await? {
+            if let Ok(mut state) = serde_json::from_str::<HydratedState>(&snap_json) {
+                let tail = self.store.get_events_after(run_id, snap_event_id).await?;
+                if !tail.is_empty() {
+                    for ev in &tail {
+                        state.apply_event(ev);
+                    }
+                    let json = serde_json::to_string(&state)?;
+                    self.store
+                        .save_snapshot(
+                            run_id,
+                            state.last_event_id,
+                            &json,
+                            Utc::now().timestamp_millis(),
+                        )
+                        .await?;
+                }
+                return Ok(state);
+            }
+        }
+
+        let events = self.store.get_events(run_id).await?;
+        let state = Self::hydrate_events(&events)?;
+        if state.last_event_id > 0 {
+            let json = serde_json::to_string(&state)?;
+            self.store
+                .save_snapshot(
+                    run_id,
+                    state.last_event_id,
+                    &json,
+                    Utc::now().timestamp_millis(),
+                )
+                .await?;
+        }
+        Ok(state)
+    }
+
+    fn hydrate_events(events: &[EventRecord]) -> Result<HydratedState> {
+        let mut state = HydratedState::default();
+        for ev in events {
+            state.apply_event(ev);
+        }
+        Ok(state)
+    }
+}
+
+impl HydratedState {
+    fn apply_event(&mut self, ev: &EventRecord) {
+        self.last_event_id = self.last_event_id.max(ev.event_id);
+        self.event_count += 1;
+        match &ev.payload {
+            EventPayload::RunStarted {
+                agent_name: a,
+                system_prompt: sp,
+                user_prompt: up,
+                model: m,
+            } => {
+                self.agent_name = a.clone();
+                self.system_prompt = sp.clone();
+                self.model = m.clone();
+                if !sp.is_empty() {
+                    self.messages.push(Message::system(sp.clone()));
+                }
+                self.messages.push(Message::user(up.clone()));
+            }
+            EventPayload::ModelRequested { .. } => {}
+            EventPayload::ModelResponded { response, cost_usd } => {
+                self.model_responses_by_key
+                    .insert(ev.idempotency_key.clone(), (response.clone(), *cost_usd));
+                self.usage.prompt_tokens += response.usage.prompt_tokens;
+                self.usage.completion_tokens += response.usage.completion_tokens;
+                self.usage.total_tokens += response.usage.total_tokens;
+                self.usage.cost_usd += *cost_usd;
+                self.usage.steps += 1;
+
+                self.messages.push(Message::assistant(
+                    response.content.clone(),
+                    response.tool_calls.clone(),
+                ));
+                let tool_step = ev.step_index + 1;
+                self.next_step_index = self.next_step_index.max(tool_step);
+                for tc in &response.tool_calls {
+                    self.active_tool_calls.push((tool_step, tc.clone()));
+                }
+            }
+            EventPayload::ToolRequested { .. } => {}
+            EventPayload::ToolCompleted {
+                call_id,
+                tool_name,
+                output,
+                is_error,
+                duration_ms,
+            } => {
+                self.tool_outputs_by_key.insert(
+                    ev.idempotency_key.clone(),
+                    (output.clone(), *is_error, *duration_ms),
+                );
+                self.completed_call_ids.insert(call_id.clone());
+                self.usage.tool_calls += 1;
+                self.next_step_index = self.next_step_index.max(ev.step_index + 1);
+                self.messages
+                    .push(Message::tool_result(call_id, tool_name, output));
+                if let Some((_, _, tc)) = &self.pending_approval {
+                    if &tc.id == call_id {
+                        self.pending_approval = None;
+                    }
+                }
+            }
+            EventPayload::HumanApprovalRequested {
+                approval_id,
+                call_id,
+                tool_name,
+                arguments,
+            } => {
+                self.last_suspension_started_ms = Some(ev.timestamp_ms);
+                self.pending_approval = Some((
+                    ev.step_index,
+                    approval_id.clone(),
+                    ToolCall {
+                        id: call_id.clone(),
+                        name: tool_name.clone(),
+                        arguments: arguments.clone(),
+                    },
+                ));
+            }
+            EventPayload::HumanApprovalReceived {
+                approval_id,
+                decision,
+            } => {
+                if let Some(started) = self.last_suspension_started_ms.take() {
+                    self.suspended_ms += (ev.timestamp_ms - started).max(0);
+                }
+                self.approvals_by_id
+                    .insert(approval_id.clone(), decision.clone());
+            }
+            EventPayload::BudgetExceeded { .. } => {
+                self.terminal_status = Some(RunStatus::BudgetExceeded);
+            }
+            EventPayload::RunCompleted { final_output: out } => {
+                self.terminal_status = Some(RunStatus::Completed);
+                self.final_output = Some(out.clone());
+            }
+            EventPayload::RunFailed { .. } => {
+                self.terminal_status = Some(RunStatus::Failed);
+            }
+        }
+
+        self.pending_tool_calls = self
+            .active_tool_calls
+            .iter()
+            .filter(|(_, tc)| !self.completed_call_ids.contains(&tc.id))
+            .cloned()
             .collect();
-
-        // Only advance next_step_index past the last completed tool batch if tools are done
-        let next_step_index = if events.is_empty() { 0 } else { max_step };
-
-        Ok(HydratedState {
-            agent_name,
-            system_prompt,
-            model,
-            messages,
-            usage,
-            next_step_index,
-            model_responses_by_key,
-            tool_outputs_by_key,
-            approvals_by_id,
-            pending_tool_calls,
-            pending_approval: pending_approval_req,
-            terminal_status,
-            final_output,
-        })
     }
 }

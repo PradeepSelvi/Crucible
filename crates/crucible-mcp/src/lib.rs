@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use crucible_sandbox::subprocess::{attach_process_guard, configure_sandbox_command, ProcessSandboxGuard};
 use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,7 +41,7 @@ struct JsonRpcError {
 }
 
 /// Configuration for connecting to a Tier-2 OS-sandboxed external MCP server over stdio.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct McpServerSpec {
     pub name: String,
     pub command: String,
@@ -49,8 +49,20 @@ pub struct McpServerSpec {
     pub args: Vec<String>,
     #[serde(default)]
     pub allowed_env: HashMap<String, String>,
+    #[serde(default)]
+    pub fs_read: Vec<String>,
+    #[serde(default)]
+    pub fs_write: Vec<String>,
+    #[serde(default)]
+    pub http_allow: Vec<String>,
+    #[serde(default = "default_memory_mb")]
+    pub max_memory_mb: usize,
     #[serde(default = "default_timeout")]
     pub timeout_ms: u64,
+}
+
+fn default_memory_mb() -> usize {
+    256
 }
 
 fn default_timeout() -> u64 {
@@ -67,36 +79,34 @@ pub struct McpClient {
 }
 
 struct McpProcessIo {
-    _child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    _guard: Option<ProcessSandboxGuard>,
+    _child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    stdout: BufReader<tokio::process::ChildStdout>,
 }
 
 impl McpClient {
-    /// Spawns the MCP server in an environment-scrubbed subprocess and completes the MCP handshake.
+    /// Spawns the MCP server inside the Tier 2 OS-sandboxed subprocess container and completes the MCP handshake.
     pub async fn connect(spec: McpServerSpec) -> Result<Self> {
-        let mut cmd = Command::new(&spec.command);
-        cmd.args(&spec.args);
-        cmd.env_clear();
-        if let Ok(path) = std::env::var("PATH") {
-            cmd.env("PATH", path);
-        }
-        #[cfg(windows)]
-        if let Ok(sysroot) = std::env::var("SystemRoot") {
-            cmd.env("SystemRoot", sysroot);
-        }
+        let mut cmd = configure_sandbox_command(
+            &spec.command,
+            &spec.args,
+            &spec.fs_read,
+            &spec.fs_write,
+            &spec.http_allow,
+        );
         for (k, v) in &spec.allowed_env {
             cmd.env(k, v);
         }
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+            .stderr(Stdio::null());
 
         let mut child = cmd.spawn().map_err(|e| CrucibleError::ToolExecution {
             tool: spec.name.clone(),
             message: format!("failed to spawn MCP server '{}': {e}", spec.command),
         })?;
+        let guard = attach_process_guard(&child, spec.max_memory_mb);
 
         let stdin = child.stdin.take().ok_or_else(|| CrucibleError::ToolExecution {
             tool: spec.name.clone(),
@@ -112,6 +122,7 @@ impl McpClient {
             timeout_ms: spec.timeout_ms,
             next_id: AtomicI64::new(1),
             io: Mutex::new(McpProcessIo {
+                _guard: guard,
                 _child: child,
                 stdin,
                 stdout: BufReader::new(stdout),

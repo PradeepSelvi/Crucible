@@ -26,6 +26,13 @@ cargo test --workspace
 PYTHONPATH=sdk/python python -m unittest discover -s sdk/python/tests
 ```
 
+### Production Hardening Features
+
+* **WASI-to-Proxy Host Bridge:** Strict WASI modules can import `crucible::http_request` backed directly by `HostSecretProxy` (`http_allow` globs, scoped secret injection, and `SecretScrubber` covering raw/base64/URL-encoded secrets + common token patterns).
+* **OS Subprocess Isolation:** Tier 2 subprocesses and `McpClient` servers run under `env_clear()`, macOS Seatbelt (`sandbox-exec`), Linux `PR_SET_NO_NEW_PRIVS` + Landlock ABI filesystem confinement, and Win32 Job Objects (`KILL_ON_JOB_CLOSE` + memory caps).
+* **Resilience & Snapshots:** Transient 429/5xx LLM retries with exponential backoff, HITL suspended-time exclusion in `BudgetGate`, and incremental SQLite WAL `snapshots` hydration.
+* **Daemon Security & Queueing (`crucibled`):** Optional Bearer token auth (`--api-token` / `CRUCIBLE_API_TOKEN`), bounded async queue (`POST /v1/runs/async` returning `202 Accepted`), and automatic recovery of interrupted `Running` jobs on daemon startup.
+
 ### Run a Durable Agent
 
 ```bash

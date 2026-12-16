@@ -15,6 +15,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 crucible-llm = { path = "../crucible-llm" }
 crucible-store = { path = "../crucible-store" }
 reqwest.workspace = true

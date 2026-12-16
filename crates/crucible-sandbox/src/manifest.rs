@@ -14,11 +14,33 @@ pub enum IsolationTier {
     Trusted,
 }
 
-/// Top-level TOML manifest file (`[tool.<name>]`).
+/// Top-level TOML manifest file (`[tool.<name>]` and optional `[mcp.<name>]`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CapabilityManifestFile {
     #[serde(default)]
     pub tool: HashMap<String, ToolCapabilitySpec>,
+    #[serde(default)]
+    pub mcp: HashMap<String, McpToolManifestSpec>,
+}
+
+/// Declarative external MCP server entry inside `crucible.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpToolManifestSpec {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub fs_read: Vec<String>,
+    #[serde(default)]
+    pub fs_write: Vec<String>,
+    #[serde(default)]
+    pub http_allow: Vec<String>,
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    #[serde(default = "default_max_memory_mb")]
+    pub max_memory_mb: usize,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
 }
 
 /// Declarative capability manifest for a single tool.

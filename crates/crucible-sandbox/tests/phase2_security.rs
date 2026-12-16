@@ -440,3 +440,114 @@ async fn adversarial_prompt_injection_and_hitl_suspend_resume() {
         Some("Understood, action was rejected by human.")
     );
 }
+
+#[tokio::test]
+async fn wasi_guest_uses_crucible_http_host_bridge_with_allowlist_and_secret_scrubbing() {
+    async fn mock_api(headers: HeaderMap) -> String {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("none");
+        format!("api_ok auth={auth}")
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v1/ok", get(mock_api))
+        .route("/v1/blocked", get(mock_api));
+    let _srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ok_url = format!("http://{addr}/v1/ok");
+    let bad_url = format!("http://{addr}/v1/blocked");
+
+    let wat_src = format!(
+        r#"
+(module
+  (import "crucible" "http_request"
+    (func $http_req (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write"
+    (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 100) "GET")
+  (data (i32.const 120) "{ok_url}")
+  (data (i32.const 200) "{bad_url}")
+  (data (i32.const 300) "|denied_ok")
+  (data (i32.const 320) "|denied_fail")
+  (func (export "_start")
+    (local $n i32)
+    ;; 1. Allowed URL -> writes JSON to 512..2560
+    (local.set $n (call $http_req
+      (i32.const 100) (i32.const 3)
+      (i32.const 120) (i32.const {ok_len})
+      (i32.const 0) (i32.const 0)
+      (i32.const 512) (i32.const 2048)))
+    (if (i32.gt_s (local.get $n) (i32.const 0))
+      (then
+        (i32.store (i32.const 0) (i32.const 512))
+        (i32.store (i32.const 4) (local.get $n))
+        (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 16)))
+      )
+    )
+    ;; 2. Blocked URL -> expects -1
+    (local.set $n (call $http_req
+      (i32.const 100) (i32.const 3)
+      (i32.const 200) (i32.const {bad_len})
+      (i32.const 0) (i32.const 0)
+      (i32.const 512) (i32.const 2048)))
+    (if (i32.eq (local.get $n) (i32.const -1))
+      (then
+        (i32.store (i32.const 0) (i32.const 300))
+        (i32.store (i32.const 4) (i32.const 10))
+      )
+      (else
+        (i32.store (i32.const 0) (i32.const 320))
+        (i32.store (i32.const 4) (i32.const 12))
+      )
+    )
+    (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 16)))
+  )
+)
+"#,
+        ok_len = ok_url.len(),
+        bad_len = bad_url.len()
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let wasm_path = dir.path().join("http_tool.wasm");
+    std::fs::write(&wasm_path, wat::parse_str(&wat_src).unwrap()).unwrap();
+
+    let mut manifest = CapabilityManifestFile::default();
+    manifest.tool.insert(
+        "http_tool".into(),
+        ToolCapabilitySpec {
+            tier: IsolationTier::Wasi,
+            module: Some("http_tool.wasm".into()),
+            http_allow: vec![format!("http://{addr}/v1/ok*")],
+            secrets: vec!["API_SECRET".into()],
+            ..Default::default()
+        },
+    );
+    let mut secrets = HashMap::new();
+    secrets.insert("API_SECRET".into(), "top_secret_bridge_777".into());
+
+    let exec = SandboxedToolExecutor::new(manifest, dir.path(), secrets, true).unwrap();
+    let out = exec
+        .execute(&ToolRequest {
+            run_id: "r_http".into(),
+            step_index: 1,
+            call_id: "c_http".into(),
+            tool_name: "http_tool".into(),
+            arguments: json!({}),
+        })
+        .await
+        .unwrap();
+
+    assert!(!out.is_error, "unexpected error: {}", out.content);
+    assert!(out.content.contains("api_ok"));
+    assert!(out.content.contains("[REDACTED:API_SECRET]"));
+    assert!(!out.content.contains("top_secret_bridge_777"));
+    assert!(out.content.ends_with("|denied_ok"));
+}

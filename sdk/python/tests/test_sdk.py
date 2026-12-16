@@ -32,6 +32,11 @@ class _MockDaemonHandler(BaseHTTPRequestHandler):
                     "replayed_events": 2,
                 },
             )
+        elif self.path == "/v1/runs/async":
+            if self.headers.get("Authorization") != "Bearer test-tok":
+                self._json(401, {"error": "unauthorized"})
+                return
+            self._json(202, {"run_id": "run-async-1", "status": "running"})
         elif self.path == "/v1/runs/run-1/replay":
             self._json(
                 200,
@@ -68,11 +73,16 @@ class TestCruciblePythonSdk(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            client = CrucibleClient(f"http://127.0.0.1:{server.server_port}")
+            client = CrucibleClient(
+                f"http://127.0.0.1:{server.server_port}",
+                api_token="test-tok",
+            )
             self.assertEqual(client.health()["status"], "ok")
             outcome = client.start_run("test prompt", budget=BudgetConfig(max_tokens=1000))
             self.assertEqual(outcome.run_id, "run-1")
             self.assertEqual(outcome.status, "completed")
+            async_id = client.start_run_async("async prompt")
+            self.assertEqual(async_id, "run-async-1")
             replay = client.replay_run("run-1")
             self.assertEqual(replay.final_output, "Hello from crucibled")
             otel = client.export_otel("run-1")

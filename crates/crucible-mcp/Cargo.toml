@@ -8,6 +8,7 @@ description = "Native MCP client (Tier 2 sandboxed) and MCP server for Crucible"
 [dependencies]
 async-trait.workspace = true
 crucible-core = { path = "../crucible-core" }
+crucible-sandbox = { path = "../crucible-sandbox" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
