@@ -1,0 +1,9 @@
+[tool.web_researcher]
+tier = "wasi"
+module = "tools/web_researcher.wasm"
+description = "Fetches allowlisted documentation pages without host credentials"
+max_fuel = 500_000_000
+max_memory_mb = 64
+timeout_ms = 5000
+http_allow = ["https://docs.rs/*", "https://arxiv.org/*"]
+secrets = []

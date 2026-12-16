@@ -1,0 +1,11 @@
+[tool.github_issue_reader]
+tier = "wasi"
+module = "tools/github_reader.wasm"
+description = "Fetches GitHub issues through the host secret-injecting HTTP proxy"
+max_fuel = 500_000_000
+max_memory_mb = 64
+timeout_ms = 5000
+fs_read = []
+fs_write = []
+http_allow = ["https://api.github.com/repos/org/*"]
+secrets = ["GITHUB_TOKEN"]

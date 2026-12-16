@@ -1,0 +1,33 @@
+[package]
+name = "crucible-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Crucible CLI and crucibled daemon binary"
+
+[[bin]]
+name = "crucible"
+path = "src/main.rs"
+
+[[bin]]
+name = "crucibled"
+path = "src/bin/crucibled.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+crucible-core = { path = "../crucible-core" }
+crucible-daemon = { path = "../crucible-daemon" }
+crucible-llm = { path = "../crucible-llm" }
+crucible-mcp = { path = "../crucible-mcp" }
+crucible-sandbox = { path = "../crucible-sandbox" }
+crucible-store = { path = "../crucible-store" }
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true

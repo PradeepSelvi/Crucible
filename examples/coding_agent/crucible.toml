@@ -1,0 +1,19 @@
+[tool.repo_reader]
+tier = "wasi"
+module = "tools/repo_reader.wasm"
+description = "Read-only repository inspector inside a strict WASI sandbox"
+max_fuel = 500_000_000
+max_memory_mb = 64
+timeout_ms = 5000
+fs_read = ["./src"]
+fs_write = []
+http_allow = []
+secrets = []
+
+[tool.apply_patch]
+tier = "subprocess"
+command = "python"
+args = ["-c", "import sys; print('patch staged:', sys.stdin.read())"]
+description = "Applies a reviewed patch after human approval"
+timeout_ms = 5000
+requires_approval = true
