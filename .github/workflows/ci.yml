@@ -2,7 +2,7 @@ name: Crucible CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "fix/**", "feat/**"]
     tags: ["v*"]
   pull_request:
     branches: [main]

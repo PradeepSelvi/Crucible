@@ -76,11 +76,15 @@ async fn chaos_process_kill_mid_run_resumes_without_duplicate_tool_execution() {
     )
     .unwrap();
 
+    let python_cmd = if cfg!(windows) { "python" } else { "python3" };
+    let dir_escaped = dir.path().to_string_lossy().replace('\\', "\\\\");
     let manifest_toml = format!(
         r#"[tool.record_side_effect]
 tier = "subprocess"
-command = "python"
+command = "{python_cmd}"
 args = ["{}"]
+fs_read = ["{dir_escaped}"]
+fs_write = ["{dir_escaped}"]
 timeout_ms = 5000
 "#,
         script_path.display().to_string().replace('\\', "\\\\")
@@ -134,7 +138,12 @@ timeout_ms = 5000
     let _ = child.wait();
 
     // Verify tool ran exactly once before the crash
-    let log_before = std::fs::read_to_string(&log_path).unwrap();
+    let log_before = std::fs::read_to_string(&log_path).unwrap_or_else(|e| {
+        panic!(
+            "failed to read {}: {e}",
+            log_path.display()
+        )
+    });
     assert_eq!(log_before.lines().count(), 1);
 
     // Inspect list to get run_id

@@ -562,9 +562,10 @@ async fn tier2_subprocess_strips_host_secrets_and_isolates_fs() {
     std::fs::create_dir_all(&forbidden).unwrap();
     std::fs::write(forbidden.join("secret.txt"), "top-secret-file").unwrap();
 
+    let python_cmd = if cfg!(windows) { "python" } else { "python3" };
     let spec = ToolCapabilitySpec {
         tier: IsolationTier::Subprocess,
-        command: Some("python".into()),
+        command: Some(python_cmd.into()),
         args: vec![
             "-c".into(),
             "import os; print(os.environ.get('CRUCIBLE_SUBPROC_SECRET', 'CLEAN'))".into(),
@@ -586,7 +587,7 @@ async fn tier2_subprocess_strips_host_secrets_and_isolates_fs() {
     {
         let read_forbidden = ToolCapabilitySpec {
             tier: IsolationTier::Subprocess,
-            command: Some("python".into()),
+            command: Some(python_cmd.into()),
             args: vec![
                 "-c".into(),
                 format!(
@@ -602,6 +603,11 @@ async fn tier2_subprocess_strips_host_secrets_and_isolates_fs() {
             crucible_sandbox::run_sandboxed_subprocess("subproc_fs_check", &read_forbidden, "")
                 .await
                 .unwrap();
-        assert_eq!(fs_out.content.trim(), "BLOCKED");
+        assert_eq!(
+            fs_out.content.trim(),
+            "BLOCKED",
+            "expected BLOCKED, got: {}",
+            fs_out.content
+        );
     }
 }
