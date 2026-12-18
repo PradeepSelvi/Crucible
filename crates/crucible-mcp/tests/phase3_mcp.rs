@@ -105,11 +105,13 @@ for line in sys.stdin:
     )
     .unwrap();
 
+    let python_cmd = if cfg!(windows) { "python" } else { "python3" };
     let client = McpClient::connect(McpServerSpec {
         name: "py-mcp".into(),
-        command: "python".into(),
+        command: python_cmd.into(),
         args: vec![py_server.to_string_lossy().to_string()],
         allowed_env: HashMap::new(),
+        fs_read: vec![dir.path().to_string_lossy().to_string()],
         timeout_ms: 5000,
         ..Default::default()
     })

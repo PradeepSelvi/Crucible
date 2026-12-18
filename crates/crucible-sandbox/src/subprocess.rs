@@ -200,17 +200,27 @@ fn build_os_command(
     fs_write: &[String],
     http_allow: &[String],
 ) -> Command {
+    let escape_sbpl = |p: &str| -> String {
+        let canon = std::fs::canonicalize(p)
+            .map(|c| c.to_string_lossy().to_string())
+            .unwrap_or_else(|_| p.to_string());
+        canon.replace('\\', "\\\\").replace('"', "\\\"")
+    };
+
+    // Allow Apple dyld/Mach runtime initialization while denying user/temp FS and writes by default.
     let mut profile = String::from(
-        "(version 1)\n(deny default)\n(allow process-exec)\n(allow process-fork)\n(allow sysctl-read)\n(allow file-read-metadata)\n(allow file-read* (subpath \"/usr\") (subpath \"/System\") (subpath \"/Library\") (subpath \"/bin\") (subpath \"/sbin\") (subpath \"/opt/homebrew\") (subpath \"/private/etc/ssl\"))\n",
+        "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write* (literal \"/dev/null\"))\n(deny file-read* (subpath \"/Users\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\"))\n",
     );
     for r in fs_read {
-        profile.push_str(&format!("(allow file-read* (subpath \"{r}\"))\n"));
+        let esc = escape_sbpl(r);
+        profile.push_str(&format!("(allow file-read* (subpath \"{esc}\"))\n"));
     }
     for w in fs_write {
-        profile.push_str(&format!("(allow file-read* file-write* (subpath \"{w}\"))\n"));
+        let esc = escape_sbpl(w);
+        profile.push_str(&format!("(allow file-read* file-write* (subpath \"{esc}\"))\n"));
     }
-    if !http_allow.is_empty() {
-        profile.push_str("(allow network-outbound)\n");
+    if http_allow.is_empty() {
+        profile.push_str("(deny network-outbound)\n");
     }
     let mut cmd = Command::new("sandbox-exec");
     cmd.arg("-p").arg(profile).arg(program).args(args);
