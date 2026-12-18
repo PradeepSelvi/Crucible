@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use wasmtime::{Caller, Config, Engine, Module, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::pipe::{MemoryInputPipe, MemoryOutputPipe};
 use wasmtime_wasi::preview1::{self, WasiP1Ctx};
 use wasmtime_wasi::{DirPerms, FilePerms, WasiCtx, WasiCtxBuilder, WasiView};
@@ -32,6 +32,7 @@ impl WasiView for SandboxState {
 /// and a `crucible::http_request` host bridge backed by `HostSecretProxy`.
 pub struct WasiSandbox {
     engine: Engine,
+    linker: Arc<Linker<SandboxState>>,
     module_cache: Mutex<HashMap<PathBuf, Module>>,
     _epoch_ticker: tokio::task::JoinHandle<()>,
 }
@@ -45,6 +46,12 @@ impl WasiSandbox {
         let engine = Engine::new(&config)
             .map_err(|e| CrucibleError::Config(format!("wasmtime engine init failed: {e}")))?;
 
+        let mut linker = Linker::<SandboxState>::new(&engine);
+        preview1::add_to_linker_sync(&mut linker, |s| &mut s.wasi).map_err(|e| {
+            CrucibleError::Config(format!("failed to link WASI p1: {e}"))
+        })?;
+        link_crucible_http(&mut linker)?;
+
         // Background 10ms epoch ticker enables deterministic wall-clock timeout enforcement.
         let ticker_engine = engine.clone();
         let epoch_ticker = tokio::spawn(async move {
@@ -57,6 +64,7 @@ impl WasiSandbox {
 
         Ok(Self {
             engine,
+            linker: Arc::new(linker),
             module_cache: Mutex::new(HashMap::new()),
             _epoch_ticker: epoch_ticker,
         })
@@ -117,6 +125,7 @@ impl WasiSandbox {
     ) -> Result<ToolOutput> {
         let start = Instant::now();
         let engine = self.engine.clone();
+        let linker = Arc::clone(&self.linker);
         let module = module.clone();
         let spec = spec.clone();
         let input_bytes = input_json.as_bytes().to_vec();
@@ -197,15 +206,6 @@ impl WasiSandbox {
             // Epoch ticks every 10ms.
             let deadline_ticks = (spec.timeout_ms / 10).max(1);
             store.set_epoch_deadline(deadline_ticks);
-
-            let mut linker = wasmtime::Linker::<SandboxState>::new(&engine);
-            preview1::add_to_linker_sync(&mut linker, |s| &mut s.wasi).map_err(|e| {
-                CrucibleError::ToolExecution {
-                    tool: tool_name_owned.clone(),
-                    message: format!("failed to link WASI p1: {e}"),
-                }
-            })?;
-            link_crucible_http(&mut linker)?;
 
             let instance = linker.instantiate(&mut store, &module).map_err(|e| {
                 CrucibleError::ToolExecution {

@@ -352,6 +352,8 @@
     let selectedRunId = null;
     let streamAbort = null;
     let liveTokens = "";
+    let lastRenderedKey = "";
+    const hitlDrafts = new Map();
 
     function getToken() { return sessionStorage.getItem("crucible_api_token") || ""; }
     function openModal(id) { document.getElementById(id).classList.add("open"); }
@@ -415,6 +417,7 @@
     async function selectRun(runId) {
       selectedRunId = runId;
       liveTokens = "";
+      lastRenderedKey = "";
       renderRunList();
       await loadRun(runId, true);
     }
@@ -451,11 +454,34 @@
       return { promptTok, compTok, totalTok, cost, steps, tools, finalOutput, pendingApproval };
     }
 
+    function saveActiveHitlDraft() {
+      const argsEl = document.getElementById("hitlArgs");
+      const reasonEl = document.getElementById("hitlReason");
+      if (!argsEl && !reasonEl) return;
+      const approvalId = (argsEl && argsEl.dataset.approvalId) || (reasonEl && reasonEl.dataset.approvalId);
+      if (!approvalId) return;
+      hitlDrafts.set(approvalId, {
+        args: argsEl ? argsEl.value : "",
+        reason: reasonEl ? reasonEl.value : ""
+      });
+    }
+
     async function loadRun(runId, attachStream) {
       const details = await api(`/v1/runs/${encodeURIComponent(runId)}`);
       const { run, events } = details;
+      const renderKey = `${run.run_id}:${run.status}:${events.length}`;
+      if (!attachStream && renderKey === lastRenderedKey) {
+        return;
+      }
+      saveActiveHitlDraft();
+      const prevScroll = document.getElementById("mainPane").scrollTop;
+      lastRenderedKey = renderKey;
       const stats = computeStats(events);
       const main = document.getElementById("mainPane");
+
+      const draft = stats.pendingApproval ? hitlDrafts.get(stats.pendingApproval.approval_id) : null;
+      const hitlArgsVal = draft ? draft.args : (stats.pendingApproval ? JSON.stringify(stats.pendingApproval.arguments, null, 2) : "");
+      const hitlReasonVal = draft ? draft.reason : "";
 
       const hitlHtml = (run.status === "suspended" && stats.pendingApproval) ? `
         <div class="hitl-banner">
@@ -465,9 +491,9 @@
           </div>
           <div style="font-size:12px;color:var(--muted);font-family:var(--mono)">Approval ID: ${escapeHtml(stats.pendingApproval.approval_id)}</div>
           <label>Tool Arguments (editable JSON for Modify &amp; Approve)</label>
-          <textarea id="hitlArgs" rows="3" style="font-family:var(--mono)">${escapeHtml(JSON.stringify(stats.pendingApproval.arguments, null, 2))}</textarea>
+          <textarea id="hitlArgs" data-approval-id="${escapeHtml(stats.pendingApproval.approval_id)}" oninput="saveActiveHitlDraft()" rows="3" style="font-family:var(--mono)">${escapeHtml(hitlArgsVal)}</textarea>
           <div class="row" style="justify-content:flex-end">
-            <input id="hitlReason" placeholder="Optional note or rejection reason..." style="flex:1" />
+            <input id="hitlReason" data-approval-id="${escapeHtml(stats.pendingApproval.approval_id)}" oninput="saveActiveHitlDraft()" value="${escapeHtml(hitlReasonVal)}" placeholder="Optional note or rejection reason..." style="flex:1" />
             <button class="danger" onclick="submitHitl('${escapeHtml(run.run_id)}','${escapeHtml(stats.pendingApproval.approval_id)}','rejected')">Reject</button>
             <button onclick="submitHitl('${escapeHtml(run.run_id)}','${escapeHtml(stats.pendingApproval.approval_id)}','modified')">Modify &amp; Approve</button>
             <button class="success" onclick="submitHitl('${escapeHtml(run.run_id)}','${escapeHtml(stats.pendingApproval.approval_id)}','approved')">Approve &amp; Resume</button>
@@ -534,6 +560,8 @@
           </div>
         </div>
       `;
+
+      main.scrollTop = prevScroll;
 
       if (attachStream && run.status === "running") {
         attachRunStream(runId);
@@ -616,11 +644,14 @@
         const parsed = JSON.parse(document.getElementById("hitlArgs").value);
         decision = { decision: "modified", reviewer: "ui-operator", new_arguments: parsed };
       }
+      hitlDrafts.delete(approvalId);
       await api(`/v1/runs/${encodeURIComponent(runId)}/approve`, {
         method: "POST",
         body: JSON.stringify({ approval_id: approvalId, decision, auto_resume: true })
       });
+      lastRenderedKey = "";
       await refreshRuns();
+      await loadRun(runId, true);
     }
 
     async function resumeCurrent(runId) {

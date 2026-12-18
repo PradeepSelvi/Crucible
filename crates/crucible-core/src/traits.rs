@@ -2,6 +2,7 @@ use crate::error::{CrucibleError, Result};
 use crate::events::{EventRecord, ExportedRun, NewEvent, RunRecord};
 use crate::types::{ModelRequest, ModelResponse, RunStatus, ToolDefinition, ToolOutput, ToolRequest};
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Persistent append-only event log abstraction (`crucible-store` implements SQLite WAL).
@@ -96,28 +97,42 @@ impl ToolExecutor for EmptyToolExecutor {
     }
 }
 
-/// Composes multiple `ToolExecutor` backends (e.g., WASI/subprocess manifest + MCP clients).
+/// Composes multiple `ToolExecutor` backends (e.g., WASI/subprocess manifest + MCP clients)
+/// with an O(1) precomputed tool-name lookup table.
 pub struct CompositeToolExecutor {
     executors: Vec<Arc<dyn ToolExecutor>>,
+    definitions: Vec<ToolDefinition>,
+    tool_index: HashMap<String, usize>,
 }
 
 impl CompositeToolExecutor {
     pub fn new(executors: Vec<Arc<dyn ToolExecutor>>) -> Self {
-        Self { executors }
+        let mut definitions = Vec::new();
+        let mut tool_index = HashMap::new();
+        for (idx, exec) in executors.iter().enumerate() {
+            for def in exec.list_tools() {
+                tool_index.entry(def.name.clone()).or_insert(idx);
+                definitions.push(def);
+            }
+        }
+        Self {
+            executors,
+            definitions,
+            tool_index,
+        }
     }
 }
 
 #[async_trait]
 impl ToolExecutor for CompositeToolExecutor {
     fn list_tools(&self) -> Vec<ToolDefinition> {
-        let mut all = Vec::new();
-        for exec in &self.executors {
-            all.extend(exec.list_tools());
-        }
-        all
+        self.definitions.clone()
     }
 
     async fn execute(&self, request: &ToolRequest) -> Result<ToolOutput> {
+        if let Some(&idx) = self.tool_index.get(&request.tool_name) {
+            return self.executors[idx].execute(request).await;
+        }
         for exec in &self.executors {
             if exec
                 .list_tools()
@@ -131,5 +146,65 @@ impl ToolExecutor for CompositeToolExecutor {
             tool: request.tool_name.clone(),
             reason: "tool not registered in any sandbox or MCP executor".to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    struct DummyExec(&'static str);
+
+    #[async_trait]
+    impl ToolExecutor for DummyExec {
+        fn list_tools(&self) -> Vec<ToolDefinition> {
+            vec![ToolDefinition {
+                name: self.0.to_string(),
+                description: "dummy".into(),
+                parameters: json!({"type": "object"}),
+                requires_approval: false,
+            }]
+        }
+
+        async fn execute(&self, request: &ToolRequest) -> Result<ToolOutput> {
+            Ok(ToolOutput {
+                content: format!("{}:{}", self.0, request.tool_name),
+                is_error: false,
+                duration_ms: 0,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn composite_executor_routes_indexed_tools_and_denies_unknown() {
+        let comp = CompositeToolExecutor::new(vec![
+            Arc::new(DummyExec("alpha")),
+            Arc::new(DummyExec("beta")),
+        ]);
+        assert_eq!(comp.list_tools().len(), 2);
+
+        let out = comp
+            .execute(&ToolRequest {
+                run_id: "r".into(),
+                step_index: 1,
+                call_id: "c1".into(),
+                tool_name: "beta".into(),
+                arguments: json!({}),
+            })
+            .await
+            .unwrap();
+        assert_eq!(out.content, "beta:beta");
+
+        let denied = comp
+            .execute(&ToolRequest {
+                run_id: "r".into(),
+                step_index: 1,
+                call_id: "c2".into(),
+                tool_name: "unknown".into(),
+                arguments: json!({}),
+            })
+            .await;
+        assert!(matches!(denied, Err(CrucibleError::CapabilityDenied { .. })));
     }
 }

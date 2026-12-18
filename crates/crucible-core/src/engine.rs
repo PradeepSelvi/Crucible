@@ -988,6 +988,8 @@ where
     }
 
     async fn load_or_hydrate_state(&self, run_id: &str) -> Result<HydratedState> {
+        const SNAPSHOT_INTERVAL: usize = 10;
+
         if let Some((snap_event_id, snap_json)) = self.store.load_snapshot(run_id).await? {
             if let Ok(mut state) = serde_json::from_str::<HydratedState>(&snap_json) {
                 let tail = self.store.get_events_after(run_id, snap_event_id).await?;
@@ -995,15 +997,20 @@ where
                     for ev in &tail {
                         state.apply_event(ev);
                     }
-                    let json = serde_json::to_string(&state)?;
-                    self.store
-                        .save_snapshot(
-                            run_id,
-                            state.last_event_id,
-                            &json,
-                            Utc::now().timestamp_millis(),
-                        )
-                        .await?;
+                    if tail.len() >= SNAPSHOT_INTERVAL
+                        || state.terminal_status.is_some()
+                        || state.pending_approval.is_some()
+                    {
+                        let json = serde_json::to_string(&state)?;
+                        self.store
+                            .save_snapshot(
+                                run_id,
+                                state.last_event_id,
+                                &json,
+                                Utc::now().timestamp_millis(),
+                            )
+                            .await?;
+                    }
                 }
                 return Ok(state);
             }
